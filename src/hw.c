@@ -3280,9 +3280,6 @@ static BOOLEAN HwKickYieldSyncCb(PVOID Context)
         return TRUE;
     }
     g_RingWptr[kc->Ring] = kc->NewWptr;
-    if (g_PreemptRecVa[kc->Ring] != NULL) {
-        g_PreemptRecVa[kc->Ring]->wptr = kc->NewWptr;
-    }
     DmbSy();
     /* Re-arm STOP with a fresh 0->1 edge before bumping RB_WPTR so SQE wakes into
      * SYNC|BOTH + IB1LIST_END(0x0E) + CP_CONTEXT_SWITCH_YIELD cleanly. */
@@ -4762,30 +4759,32 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
     g_RingWptr[r] = fc->NewWptr;
     InterlockedExchange((volatile LONG *)&g_RingSubmittedFence[r], (LONG)fc->Seq);
     g_FenceToRing[fc->Seq & 1023u] = (UCHAR)r;
-    if (g_PreemptRecVa[r] != NULL) {
-        g_PreemptRecVa[r]->wptr = fc->NewWptr;
-    }
     DmbSy();
 
     if (g_ActiveRings <= 1u) {
         HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
         return TRUE;
     }
+
+    /* The trigger owns the restore record. A submit that arrives during a
+     * switch is published through RB_WPTR once the target ring is active.
+     * Mark it pending before reconciliation, which can complete the switch. */
+    g_RingRestoreWptr[r] = TRUE;
     HwPreemptReconcileDirql();
-    LONG pState = InterlockedCompareExchange(&g_PreemptState, 0, 0);
-    if (pState == A740_PREEMPT_NONE && g_CurRing == r) {
-        HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
-        g_RingRestoreWptr[r] = FALSE;
-    } else if (pState == A740_PREEMPT_TRIGGERED && g_CurRing == r &&
-               (KgslR32(0x0806u) & KGSL_RING_MASK) == (KgslR32(0x0807u) & KGSL_RING_MASK) &&
-               (KgslR32(0x0210u) & ~1u) == 0u) {
-        /* Current ring is already parked idle at rptr==wptr while STOP=1 waits for a YIELD:
-         * pushing this submit (which ends in CP_CONTEXT_SWITCH_YIELD) immediately breaks the stall! */
-        HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
-        g_RingRestoreWptr[r] = FALSE;
-    } else {
-        g_RingRestoreWptr[r] = TRUE;
-        HwPreemptTriggerDirql();
+    if (g_RingRestoreWptr[r]) {
+        LONG pState = InterlockedCompareExchange(&g_PreemptState, 0, 0);
+        if (pState == A740_PREEMPT_NONE && g_CurRing == r) {
+            HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
+            g_RingRestoreWptr[r] = FALSE;
+        } else if (pState == A740_PREEMPT_TRIGGERED && g_CurRing == r &&
+                   (KgslR32(0x0806u) & KGSL_RING_MASK) == (KgslR32(0x0807u) & KGSL_RING_MASK) &&
+                   (KgslR32(0x0210u) & ~1u) == 0u) {
+            /* A parked source ring needs another YIELD to complete the switch. */
+            HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
+            g_RingRestoreWptr[r] = FALSE;
+        } else {
+            HwPreemptTriggerDirql();
+        }
     }
     /* If another ring still has pending work (e.g. Ring 2 waiting behind active Ring 0),
      * arm one-shot BIT(20) CP_CACHE_FLUSH_TS at DIRQL so the active ring's completion
