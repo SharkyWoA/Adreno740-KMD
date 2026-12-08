@@ -113,6 +113,8 @@ typedef struct _A740_BO {
     BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
     ULONG      MdssIova;    /* Cached 32-bit MDSS SMMU Stage-1 IOVA (0x40000000..0x7FFFFFFF), 0 if unmapped */
     USHORT     OwnerAsid;
+    USHORT     VmaAsids[4]; /* Lock-free snapshot of mapped ASIDs for DIRQL fast-fence check */
+    volatile LONG VmaAsidCount; /* > 4 indicates overflow -> defer to PASSIVE_LEVEL VMA walk */
     ULONG      LastFence;
     ULONG      LastRing;   /* Ring (0..3) that stamped LastFence, or 0xFFFFFFFFu if none */
     ULONG      SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
@@ -331,6 +333,7 @@ VOID     MsmBoRelease(A740_BO *Bo);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
 ULONG    MsmBoMaxInFlightFence(A740_BO *Bo);
 ULONG    MsmBoLastFenceFast(A740_BO *Bo);
+BOOLEAN  MsmBoFastFenceDone(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
 VOID     MsmGetMemoryStats(PULONG OutBoCount, PULONGLONG OutBoBytes, PULONGLONG OutDontNeedBytes);
 ULONG    MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULONG MaxDwords);
@@ -384,6 +387,8 @@ NTSTATUS DispGetMultiPlaneOverlayCaps(DXGKARG_GETMULTIPLANEOVERLAYCAPS *A);
 NTSTATUS DispGetPostCompositionCaps(DXGKARG_GETPOSTCOMPOSITIONCAPS *A);
 NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *A);
 NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *A);
+NTSTATUS DispSetPointerShape(const DXGKARG_SETPOINTERSHAPE *A);
+NTSTATUS DispSetPointerPosition(const DXGKARG_SETPOINTERPOSITION *A);
 BOOLEAN  DispNeedsContiguousScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN SeenHint, BOOLEAN IsCritical);
 BOOLEAN  DispMdssSmmuStage1Active(VOID);
 VOID     DispMdssUnmapIova(ULONG Iova);

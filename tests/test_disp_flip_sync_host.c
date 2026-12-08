@@ -12,11 +12,15 @@ static void test_dpu_latch_confirmation(void) {
     /* Real VBlank occurred: CTL_FLUSH self-cleared by hardware -> LATCHED */
     assert(a740_dpu_is_flip_latched(0u, mask, 100u, 100u, 1) == 1);
 
-    /* Real VBlank occurred: INTF_1 frame counter incremented even if another bit in CTL_FLUSH set -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 1) == 1);
+    /* Unrelated CTL_FLUSH bit (e.g., cursor DMA2 bit) does NOT block primary pipe latch */
+    assert(a740_dpu_is_flip_latched(0x400u, mask, 101u, 100u, 1) == 1);
 
-    /* 32-bit wraparound of frame counter -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 0u, 0xFFFFFFFFu, 1) == 1);
+    /* VBlank race regression: frame counter incremented BUT pipe's CTL_FLUSH bit is STILL set -> NOT latched! */
+    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 1) == 0);
+
+    /* Fallback when active_flush_mask == 0: frame counter advance & 32-bit wraparound -> LATCHED */
+    assert(a740_dpu_is_flip_latched(0u, 0u, 101u, 100u, 1) == 1);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 0u, 0xFFFFFFFFu, 1) == 1);
 
     /* Safety timeout after 2 VSync ticks (e.g., blanked display) -> LATCHED */
     assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 2) == 1);

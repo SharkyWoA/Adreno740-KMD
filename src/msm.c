@@ -311,6 +311,26 @@ static VOID BoDetachMapsLocked(A740_BO *Bo, PEPROCESS OnlyProcess, PLIST_ENTRY O
     }
 }
 
+static VOID BoRecordVmaAsidLocked(A740_BO *Bo, const A740_AS *As)
+{
+    USHORT asid = (As != NULL) ? HwAsId(As) : 0u;
+    if (Bo == NULL || asid == 0u) {
+        return;
+    }
+    LONG cnt = InterlockedCompareExchange(&Bo->VmaAsidCount, 0, 0);
+    LONG scan = (cnt < 4) ? cnt : 4;
+    for (LONG i = 0; i < scan; i++) {
+        if (Bo->VmaAsids[i] == asid) {
+            return;
+        }
+    }
+    if (cnt < 4) {
+        Bo->VmaAsids[cnt] = asid;
+        KeMemoryBarrier();
+    }
+    InterlockedIncrement(&Bo->VmaAsidCount);
+}
+
 static VOID BoDetachAllVmasLocked(A740_BO *Bo, PLIST_ENTRY OutList)
 {
     InitializeListHead(OutList);
@@ -320,6 +340,7 @@ static VOID BoDetachAllVmasLocked(A740_BO *Bo, PLIST_ENTRY OutList)
     }
     Bo->Iova = 0ULL;
     Bo->PrimaryAs = NULL;
+    InterlockedExchange(&Bo->VmaAsidCount, 0);
 }
 
 static VOID BoRemoveFromPurgeLruLocked(A740_BO *Bo)
@@ -523,6 +544,7 @@ static NTSTATUS BoEnsureVmaLocked(A740_BO *Bo, A740_AS *As, PULONGLONG OutIova)
     v->Iova = iova;
     v->Softpinned = FALSE;
     InsertTailList(&Bo->Vmas, &v->Link);
+    BoRecordVmaAsidLocked(Bo, As);
     if (Bo->Iova == 0ULL) {
         Bo->Iova = iova;
         Bo->PrimaryAs = As;
@@ -1591,6 +1613,7 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
                     v2->Iova = req;
                     v2->Softpinned = TRUE;
                     InsertTailList(&bo->Vmas, &v2->Link);
+                    BoRecordVmaAsidLocked(bo, as);
                     consumedAsRef = TRUE;
                 }
             }
@@ -3519,7 +3542,37 @@ ULONG MsmBoLastFenceFast(A740_BO *Bo)
             fence = asFence;
         }
     }
+    {
+        LONG cnt = InterlockedCompareExchange(&Bo->VmaAsidCount, 0, 0);
+        LONG scan = (cnt < 4) ? cnt : 4;
+        for (LONG i = 0; i < scan; i++) {
+            USHORT asid = Bo->VmaAsids[i];
+            if (asid != 0u && asid != Bo->OwnerAsid) {
+                ULONG asFence = HwAsidLastFence(asid);
+                if (asFence != 0u && (fence == 0u || (LONG)(asFence - fence) > 0)) {
+                    fence = asFence;
+                }
+            }
+        }
+    }
     return fence;
+}
+
+BOOLEAN MsmBoFastFenceDone(A740_BO *Bo)
+{
+    if (Bo == NULL) {
+        return TRUE;
+    }
+    if (InterlockedCompareExchange(&Bo->VmaAsidCount, 0, 0) > 4) {
+        return FALSE; /* >4 ASIDs mapped: defer to PASSIVE_LEVEL BoMaxInFlightFenceLocked */
+    }
+    {
+        ULONG fastFence = MsmBoLastFenceFast(Bo);
+        if (fastFence != 0u && !HwIsFenceDonePublic(fastFence)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
 }
 
 /* Lazy KernelVa mapping for WDDM scanout/Blt BOs only (avoids burning 1.4+ GB of Kernel System PTEs
@@ -3630,6 +3683,7 @@ A740_BO *MsmBoCreateContiguous(SIZE_T Size)
     vma->Iova = iova;
     vma->Softpinned = FALSE;
     InsertTailList(&bo->Vmas, &vma->Link);
+    BoRecordVmaAsidLocked(bo, as);
 
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     for (h = g_NextHandle; h < BO_MAX && g_BoTable[h] != NULL; h++) {}

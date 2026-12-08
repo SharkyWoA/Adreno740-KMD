@@ -30,8 +30,13 @@ static inline int a740_dpu_is_flip_latched(
     if (pending_ticks >= 2) {
         return 1;
     }
-    if (active_flush_mask != 0u && (ctl_flush_reg & active_flush_mask) == 0u) {
-        return 1;
+    if (active_flush_mask != 0u) {
+        /* Hardware CTL_FLUSH clears the pipe's flush bit(s) atomically at VBlank
+         * when the new SRC0_ADDR latches onto scanout. NEVER treat cur_frame_cnt !=
+         * flip_frame_cnt as latched while the pipe's CTL_FLUSH bit is still set: if
+         * VBlank ticked near the flip, the flip has NOT latched yet and releasing
+         * the actively scanning front buffer causes mid-scanout flash/tearing! */
+        return ((ctl_flush_reg & active_flush_mask) == 0u) ? 1 : 0;
     }
     if (cur_frame_cnt != flip_frame_cnt) {
         return 1;

@@ -404,6 +404,13 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->WDDMVersion = DXGKDDI_WDDMv2_7;
         c->HighestAcceptableAddress.QuadPart = A740_SMMU_PA_LIMIT;
         c->MaxAllocationListSlotId = 16;
+        /* SM8550 DPU 9.0 hardware cursor plane on DMA0/1 (Target 0) + DMA2/3 (Target 1):
+         * keeps mouse cursor rock-solid during DirectFlip / Independent Flip fullscreen. */
+        c->MaxPointerWidth = 128u;
+        c->MaxPointerHeight = 128u;
+        c->PointerCaps.Color = 1u;
+        c->PointerCaps.Monochrome = 1u;
+        c->PointerCaps.MaskedColor = 0u;
         c->SchedulingCaps.MultiEngineAware = 1;
         c->SchedulingCaps.PreemptionAware = 1;
         c->SchedulingCaps.NoDmaPatching = 1; /* Required by WDDM 2.x D3D12Core pre-OpenAdapter12 gate; proven stable with DWM/D3D11 */
@@ -417,7 +424,10 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->GpuEngineTopology.NbAsymetricProcessingNodes = A740_NUM_NODES;
         c->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
-        c->FlipCaps.FlipImmediateMmIo = 1;
+        /* SM8550 DPU9 Video Mode SSPPs (VIG0/1, VIG2/3) latch strictly at VBlank via CTL_FLUSH;
+         * advertising FlipImmediateMmIo=1 causes dxgkrnl to treat Present(0) as mid-frame
+         * tearing flips and recycle still-scanning front buffers early. */
+        c->FlipCaps.FlipImmediateMmIo = 0;
         c->MaxQueuedFlipOnVSync = 1;
         c->MemoryManagementCaps.DedicatedPagingEngine = 0; /* MUST be 0 on WDDM 2.0+ or dxgkrnl rejects user CreateContextVirtual on Copy/Paging node! */
         c->MemoryManagementCaps.SectionBackedPrimary = 1;
@@ -2344,15 +2354,13 @@ static NTSTATUS APIENTRY TgSetPalette(const HANDLE hAdapter, const DXGKARG_SETPA
 static NTSTATUS APIENTRY TgSetPointerPosition(const HANDLE hAdapter, const DXGKARG_SETPOINTERPOSITION *A)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_SUCCESS;
+    return DispSetPointerPosition(A);
 }
 
 static NTSTATUS APIENTRY TgSetPointerShape(const HANDLE hAdapter, const DXGKARG_SETPOINTERSHAPE *A)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_SUCCESS;
+    return DispSetPointerShape(A);
 }
 
 static NTSTATUS APIENTRY TgControlModeBehavior(const HANDLE hAdapter, DXGKARG_CONTROLMODEBEHAVIOR *A)
