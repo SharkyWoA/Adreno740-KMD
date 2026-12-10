@@ -4403,6 +4403,23 @@ VOID HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs)
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
 
+VOID HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs)
+{
+    KIRQL irql;
+    LARGE_INTEGER now;
+    if (!g_BusyAcctInit || OvershootUs == 0u) return;
+    now = KeQueryPerformanceCounter(NULL);
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    ULONG targetPid = (Pid != 0u) ? Pid : g_AcctLastSubmitPid;
+    A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(targetPid, now.QuadPart);
+    if (s != NULL) {
+        LONG v = s->PendingBusyUs - (LONG)OvershootUs;
+        if (v < -30000) v = -30000;
+        s->PendingBusyUs = v;
+    }
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
+}
+
 BOOLEAN HwStart(VOID)
 {
     BOOLEAN ok;

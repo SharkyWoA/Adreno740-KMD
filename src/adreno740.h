@@ -273,6 +273,7 @@ ULONGLONG HwReadGpuBusyCycles(VOID);
 VOID      HwAccountBusyCycles(VOID);
 ULONG     HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs);
 VOID      HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs);
+VOID      HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs);
 ULONG     HwLastSubmittedFenceForPid(ULONG Pid);
 ULONG     HwReadTsens(VOID);
 
