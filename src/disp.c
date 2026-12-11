@@ -309,6 +309,7 @@ static ULONG                    g_MpoHwCommitCount = 0u;
 static ULONG                    g_MpoFastIflipCount = 0u;
 static ULONG                    g_MpoMultiPlaneCommitCount = 0u;
 static BOOLEAN                  DispIsTarget0CloneMode(VOID);
+static BOOLEAN                  DispIsTarget0ScaledMode(VOID);
 static BOOLEAN                  DispTryImmediateMpoCommit(LONG SnapSeq);
 static BOOLEAN                  DispCommitMpoSnapshotPassive(VOID);
 
@@ -3130,12 +3131,12 @@ BOOLEAN DispNeedsWcScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN Seen
         return FALSE;
     }
     if (ScanoutHint) {
-        if (DpIsConnected() && DispIsTarget0CloneMode()) {
+        if ((DpIsConnected() && DispIsTarget0CloneMode()) || (!DpIsConnected() && DispIsTarget0ScaledMode())) {
             SIZE_T t0Min = ROUND_TO_PAGES((SIZE_T)SHENG_FB_WIDTH * (SIZE_T)SHENG_FB_HEIGHT * 4u);
             SIZE_T t0Max = 26ULL * 1024ULL * 1024ULL;
             BOOLEAN isNativeT0 = (BOOLEAN)(AlignedSize >= t0Min && AlignedSize <= t0Max);
             if (!isNativeT0 && g_FbBytes > 0u && AlignedSize <= g_FbBytes) {
-                return FALSE; /* Clone-mode scaled source: keep MmCached for fast CPU scaling */
+                return FALSE; /* Clone or non-native scaled internal mode: keep MmCached for fast CPU scaling */
             }
         }
         return TRUE;
@@ -3508,6 +3509,31 @@ VOID DispPresentRects(A740_ALLOCATION *Dst, const UCHAR *DstPixels, const RECT *
             if (pitchW < maxW) maxW = pitchW;
             if (sizeH < maxH) maxH = sizeH;
 
+            ULONG fbW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
+            ULONG fbH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
+            ULONG rawW = Dst->Desc.width ? Dst->Desc.width : fbW;
+            ULONG rawH = Dst->Desc.height ? Dst->Desc.height : fbH;
+            ULONG activeRot = (ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0);
+            ULONG swRot = a740_rot_needs_sw_transform(activeRot, rawW, rawH, fbW, fbH);
+            if ((ULONG)pitchW < rawW) rawW = (ULONG)pitchW;
+            if ((ULONG)sizeH < rawH) rawH = (ULONG)sizeH;
+            if (swRot == 0u && rawW > 0u && rawH > 0u && (rawW != fbW || rawH != fbH)) {
+                BOOLEAN isRgba = (Dst->Desc.format == 32u);
+                BOOLEAN needRevert = (BOOLEAN)(g_LastDirectPa != 0ULL);
+                BOOLEAN clearBorders = (BOOLEAN)(needRevert ||
+                                                 g_Tgt0LastScaledSrcW != rawW || g_Tgt0LastScaledSrcH != rawH);
+                DispBlitScaledAspect((PUCHAR)g_FbVa, fbW, fbH, g_PostInfo.Pitch,
+                                     DstPixels, rawW, rawH, dstPitch, isRgba, g_LutActive, clearBorders);
+                g_Tgt0LastScaledSrcW = rawW;
+                g_Tgt0LastScaledSrcH = rawH;
+                g_ShadowDirty = TRUE;
+                if (needRevert) {
+                    KeMemoryBarrier();
+                    DispRevertToSplashFbEx(FALSE, Dst);
+                }
+                KeReleaseMutex(&g_ScanLock, FALSE);
+                return;
+            }
             for (i = 0; i < Count; i++) {
                 RECT r = Rects[i];
                 LONGLONG w;
@@ -7461,6 +7487,25 @@ static BOOLEAN DispIsTarget0CloneMode(VOID)
                      InterlockedCompareExchange(&g_DpActive, 0, 0) != 0);
 }
 
+static BOOLEAN DispIsTarget0ScaledMode(VOID)
+{
+    LONG t0 = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
+    if (t0 < 0 || t0 > 1) {
+        return FALSE;
+    }
+    ULONG panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
+    ULONG panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
+    ULONG srcW = (ULONG)InterlockedCompareExchange(&g_SrcWidth[t0], 0, 0);
+    ULONG srcH = (ULONG)InterlockedCompareExchange(&g_SrcHeight[t0], 0, 0);
+    if (srcW == 0u || srcH == 0u) {
+        return FALSE;
+    }
+    if ((srcW == panelW && srcH == panelH) || (srcW == panelH && srcH == panelW)) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static BOOLEAN DispMpoResolveAllocIova(A740_ALLOCATION *Al, BOOLEAN AllowPassiveMap, ULONG *OutIova)
 {
     ULONGLONG mdlBase = 0ULL;
@@ -7704,7 +7749,8 @@ static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
         InterlockedCompareExchange(&g_FreezeInFb, 0, 0) != 0 ||
         InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0 ||
-        DispIsTarget0CloneMode()) {
+        DispIsTarget0CloneMode() ||
+        DispIsTarget0ScaledMode()) {
         return FALSE;
     }
     if ((ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0) != (ULONG)D3DKMDT_VPPR_IDENTITY) {
@@ -7779,7 +7825,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
     ULONG panelW, panelH;
 
     if (!g_ZeroCopyHwVerified || g_MdpVa == NULL || g_DispCcVa == NULL ||
-        g_LutActive || DispIsTarget0CloneMode()) {
+        g_LutActive || DispIsTarget0CloneMode() || DispIsTarget0ScaledMode()) {
         return FALSE;
     }
     if ((ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0) != (ULONG)D3DKMDT_VPPR_IDENTITY) {
@@ -8086,13 +8132,15 @@ NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPOR
 
     if (t0Cnt > 0u) {
         ULONG activeRot = (ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0);
+        BOOLEAN t0Scaled = DispIsTarget0ScaledMode();
         uint32_t failSub = 0u;
-        /* If software rotation / LUT / Clone is active, allow honest 1-plane full-screen
-         * so DWM can still flip single-plane into DispScanoutWork, but reject multi-plane! */
+        /* If software rotation / LUT / Clone / non-native scaled mode is active, allow honest
+         * 1-plane full-screen so DWM flips single-plane into DispScanoutWork scaler, but reject multi-plane! */
         if (t0Cnt == 1u &&
-            (activeRot != (ULONG)D3DKMDT_VPPR_IDENTITY || g_LutActive || DispIsTarget0CloneMode())) {
-            UINT committedW = (UINT)InterlockedCompareExchange(&g_SrcWidth[0], 0, 0);
-            UINT committedH = (UINT)InterlockedCompareExchange(&g_SrcHeight[0], 0, 0);
+            (activeRot != (ULONG)D3DKMDT_VPPR_IDENTITY || g_LutActive || DispIsTarget0CloneMode() || t0Scaled)) {
+            LONG t0Idx = (t0Src >= 0 && t0Src <= 1) ? t0Src : 0;
+            UINT committedW = (UINT)InterlockedCompareExchange(&g_SrcWidth[t0Idx], 0, 0);
+            UINT committedH = (UINT)InterlockedCompareExchange(&g_SrcHeight[t0Idx], 0, 0);
             UINT expectW = committedW ? committedW : t0PanelW;
             UINT expectH = committedH ? committedH : t0PanelH;
             const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *p0 = A->ppPlanes[t0OrigIdx[0]];
@@ -8130,7 +8178,7 @@ NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPOR
             }
             if (!a740_mpo_plan_frame(t0In, t0Cnt, t0PanelW, t0PanelH,
                                      activeRot, g_LutActive ? 1u : 0u,
-                                     DispIsTarget0CloneMode() ? 1u : 0u,
+                                     (DispIsTarget0CloneMode() || t0Scaled) ? 1u : 0u,
                                      0u, NULL, &failSub)) {
                 static LONG s_MpoRejLog = 0;
                 ULONG failOrig = (failSub < t0Cnt) ? t0OrigIdx[failSub] : 0u;
