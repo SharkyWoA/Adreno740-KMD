@@ -1867,24 +1867,54 @@ int a740_dp_ctrl_train_link(const A740_DP_HW_IO *io, A740_DP_STATE *st, uint8_t 
      * Capability Field at 0x02200 when DPCD 0x0000E bit 7 is set — matching Linux
      * drm_dp_read_dpcd_caps(), essential for DP 1.4 HBR3 USB-C to HDMI 2.0/2.1 hubs
      * that report legacy 0x12/HBR2 in 0x00000 and real 0x14/HBR3 in 0x02200!) */
+    st->ds_port_present = 0U;
+    for (uint32_t i = 0U; i < 4U; i++) st->ds_port_caps[i] = 0U;
+    st->dprx_feature_enum = 0U;
+    st->vsc_sdp_colorimetry_supported = 0U;
+
     if (a740_dp_dpcd_read(io, DPCD_REV, st->dpcd_raw, 16U) != 0) {
         return -2;
     }
     if (a740_dp_parse_dpcd_caps(st->dpcd_raw, &st->caps) != 0) {
         return -3;
     }
-    if ((st->dpcd_raw[DPCD_TRAINING_AUX_RD_INT] & DPCD_EXT_CAP_PRESENT_BIT) != 0U ||
-        (st->caps.dpcd_rev < 0x14U && (st->dpcd_raw[DPCD_MAX_DOWNSPREAD] & 0x80U) != 0U)) {
-        uint8_t ext_dpcd[16];
-        A740_DP_LINK_CAPS ext_caps;
-        if (a740_dp_dpcd_read(io, DPCD_EXT_REV, ext_dpcd, 16U) == 0 &&
-            a740_dp_parse_dpcd_caps(ext_dpcd, &ext_caps) == 0 &&
-            ext_caps.dpcd_rev >= st->caps.dpcd_rev &&
-            ext_caps.max_link_rate >= st->caps.max_link_rate) {
-            for (uint32_t i = 0U; i < 16U; i++) {
-                st->dpcd_raw[i] = ext_dpcd[i];
+    {
+        uint8_t ext_present = ((st->dpcd_raw[DPCD_TRAINING_AUX_RD_INT] & DPCD_EXT_CAP_PRESENT_BIT) != 0U ||
+                               (st->caps.dpcd_rev < 0x14U && (st->dpcd_raw[DPCD_MAX_DOWNSPREAD] & 0x80U) != 0U))
+                                  ? 1U : 0U;
+        uint8_t ds_present = (st->dpcd_raw[DPCD_DOWNSTREAM_PORT_PRESENT] & 0x01U) ? 1U : 0U;
+        if (ext_present) {
+            uint8_t ext_dpcd[16];
+            A740_DP_LINK_CAPS ext_caps;
+            if (a740_dp_dpcd_read(io, DPCD_EXT_REV, ext_dpcd, 16U) == 0 &&
+                a740_dp_parse_dpcd_caps(ext_dpcd, &ext_caps) == 0 &&
+                ext_caps.dpcd_rev >= st->caps.dpcd_rev &&
+                ext_caps.max_link_rate >= st->caps.max_link_rate) {
+                for (uint32_t i = 0U; i < 16U; i++) {
+                    st->dpcd_raw[i] = ext_dpcd[i];
+                }
+                st->caps = ext_caps;
+                if (st->dpcd_raw[DPCD_DOWNSTREAM_PORT_PRESENT] & 0x01U) {
+                    ds_present = 1U;
+                }
             }
-            st->caps = ext_caps;
+        }
+        if (ds_present) {
+            uint8_t ds_caps[4];
+            if (a740_dp_dpcd_read(io, DPCD_DOWNSTREAM_PORT_0, ds_caps, 4U) == 0) {
+                st->ds_port_present = 1U;
+                for (uint32_t i = 0U; i < 4U; i++) {
+                    st->ds_port_caps[i] = ds_caps[i];
+                }
+            }
+        }
+        if (ext_present || st->caps.dpcd_rev >= 0x13U) {
+            uint8_t feat = 0U;
+            if (a740_dp_dpcd_read(io, DPCD_DPRX_FEATURE_ENUM, &feat, 1U) == 0) {
+                st->dprx_feature_enum = feat;
+                st->vsc_sdp_colorimetry_supported =
+                    (feat & DPCD_VSC_SDP_EXT_COLORIMETRY_SUPPORTED) ? 1U : 0U;
+            }
         }
     }
 
@@ -2001,6 +2031,47 @@ fallback:
     return -10;
 }
 
+static void dp_ctrl_program_color_sdps(const A740_DP_HW_IO *io, const A740_DP_STATE *st,
+                                       uint8_t bpc, int use_vsc, int send_drm_if)
+{
+    uint32_t orig_sdp_cfg = dp_link_rd(io, REG_DP_SDP_CFG);
+    uint32_t orig_sdp_cfg2 = dp_link_rd(io, REG_DP_SDP_CFG2);
+    uint32_t sdp_cfg = orig_sdp_cfg;
+    uint32_t sdp_cfg2 = orig_sdp_cfg2;
+    uint32_t sdp[10];
+    unsigned i;
+
+    if (use_vsc && a740_dp_build_vsc_sdp(bpc, st->color_cfg.bt2020_rgb, sdp) == 0) {
+        for (i = 0U; i < 10U; i++) {
+            dp_link_wr(io, REG_DP_GENERIC0_0 + i * 4U, sdp[i]);
+        }
+        sdp_cfg |= DP_SDP_CFG_GEN0_SDP_EN;
+        sdp_cfg2 |= DP_SDP_CFG2_GEN0_SDPSIZE_VALID;
+    } else {
+        sdp_cfg &= ~DP_SDP_CFG_GEN0_SDP_EN;
+        sdp_cfg2 &= ~DP_SDP_CFG2_GEN0_SDPSIZE_VALID;
+    }
+
+    if (send_drm_if && st->color_cfg.hdr_meta.valid &&
+        a740_dp_build_drm_infoframe_sdp(&st->color_cfg.hdr_meta, sdp) == 0) {
+        for (i = 0U; i < 10U; i++) {
+            dp_link_wr(io, REG_DP_GENERIC1_0 + i * 4U, sdp[i]);
+        }
+        sdp_cfg |= DP_SDP_CFG_GEN1_SDP_EN;
+        sdp_cfg2 |= DP_SDP_CFG2_GEN1_SDPSIZE_VALID;
+    } else {
+        sdp_cfg &= ~DP_SDP_CFG_GEN1_SDP_EN;
+        sdp_cfg2 &= ~DP_SDP_CFG2_GEN1_SDPSIZE_VALID;
+    }
+
+    dp_link_wr(io, REG_DP_SDP_CFG, sdp_cfg);
+    dp_link_wr(io, REG_DP_SDP_CFG2, sdp_cfg2);
+    if (sdp_cfg != orig_sdp_cfg || sdp_cfg2 != orig_sdp_cfg2 || use_vsc || send_drm_if) {
+        dp_link_wr(io, REG_DP_SDP_CFG3, DP_SDP_CFG3_UPDATE_SDP);
+        dp_link_wr(io, REG_DP_SDP_CFG3, 0U);
+    }
+}
+
 /*
  * Exact 1:1 Linux msm_dp_ctrl_on_stream() + msm_dp_panel_timing_cfg() + msm_dp_ctrl_setup_tr_unit().
  */
@@ -2010,13 +2081,27 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
     uint32_t h_total, v_total, h_start_from_sync, v_start_from_sync;
     uint32_t hs_vs_pol, active_hv, misc_val, mvid, nvid;
     uint32_t dp_tu, valid_b1, valid_b2, cfg, mainlink_ctrl, p0_cfg;
+    uint8_t bpc, bpp, bpc_code;
+    int use_vsc, send_drm_if;
     A740_DP_TU_RESULT tu;
 
     if (!io || !st || !timing || !st->link_trained || timing->pixel_clk_khz == 0U) {
         return -1;
     }
-    if (!a740_dp_timing_fits_hw(timing, st->active_link_rate, st->active_lanes)) {
-        return -4; /* Pixel clock exceeds SM8550 675 MHz single-pixel limit or link bandwidth */
+    bpc = (st->color_cfg.bpc == 10U) ? 10U : 8U;
+    bpp = (bpc == 10U) ? 30U : 24U;
+    bpc_code = (bpc == 10U) ? DP_BIT_DEPTH_10BPC : DP_BIT_DEPTH_8BPC;
+    /* DP 1.4 section 2.2.4.3: MISC1[6]=1 + VSC SDP colorimetry is only legal when
+     * DPRX_FEATURE_ENUMERATION_LIST (DPCD 0x02210) bit 3 is advertised by the receiver/PCON. */
+    if ((st->color_cfg.bt2020_rgb || st->color_cfg.hdr10_active) &&
+        !st->vsc_sdp_colorimetry_supported) {
+        return -6;
+    }
+    use_vsc = (st->color_cfg.bt2020_rgb || st->color_cfg.hdr10_active) ? 1 : 0;
+    send_drm_if = (use_vsc && st->color_cfg.hdr10_active && st->color_cfg.hdr_meta.valid) ? 1 : 0;
+    if (!a740_dp_timing_fits_bpp(timing, st->active_link_rate, st->active_lanes,
+                                 bpp, st->hdr_caps.hdmi_max_tmds_mhz)) {
+        return -4; /* Pixel clock exceeds 675 MHz, link bandwidth, or HDMI TMDS limit */
     }
 
     /* If reconfiguring an active stream, push idle cleanly before re-programming PIXEL0_RCGR */
@@ -2051,17 +2136,24 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
     }
     dp_link_wr(io, DP_LINK_MAINLINK_CTRL, mainlink_ctrl);
 
-    /* 4. Stream BPC (8bpc RGB) in DP_CONFIGURATION_CTRL */
+    /* 4. Stream BPC in DP_CONFIGURATION_CTRL (keep bit 7 cleared for BT.2020 RGB;
+     * VSC SDP is enabled via GEN0 + SDP_CFG/CFG2/CFG3 + MISC1[6]). */
     cfg = dp_link_rd(io, DP_LINK_CONFIGURATION_CTRL);
     cfg &= ~(DP_CONFIG_CTRL_RGB_YUV_MASK | DP_CONFIG_CTRL_BPC_MASK | DP_CONFIG_CTRL_SEND_VSC);
-    cfg |= (1U << DP_CONFIG_CTRL_BPC_SHIFT); /* 8 bpc */
+    cfg |= ((uint32_t)bpc_code << DP_CONFIG_CTRL_BPC_SHIFT);
     dp_link_wr(io, DP_LINK_CONFIGURATION_CTRL, cfg);
 
-    /* 5. MISC1_MISC0 (8bpc legacy RGB + synchronous clock) */
+    /* 5. MISC1_MISC0 (synchronous clock + BPC; clear component/range/colorimetry bits [4:1]) */
     misc_val = dp_link_rd(io, DP_LINK_MISC1_MISC0);
-    misc_val &= ~(0x07U << DP_MISC0_TEST_BITS_DEPTH_SHIFT);
-    misc_val |= (1U << DP_MISC0_TEST_BITS_DEPTH_SHIFT) | DP_MISC0_SYNCHRONOUS_CLK;
+    misc_val &= ~((0x07U << DP_MISC0_TEST_BITS_DEPTH_SHIFT) |
+                  (0x0FU << DP_MISC0_COLORIMETRY_SHIFT) |
+                  DP_MISC1_VSC_SDP_COLORIMETRY);
+    misc_val |= ((uint32_t)bpc_code << DP_MISC0_TEST_BITS_DEPTH_SHIFT) | DP_MISC0_SYNCHRONOUS_CLK;
+    if (use_vsc) {
+        misc_val |= DP_MISC1_VSC_SDP_COLORIMETRY;
+    }
     dp_link_wr(io, DP_LINK_MISC1_MISC0, misc_val);
+    dp_ctrl_program_color_sdps(io, st, bpc, use_vsc, send_drm_if);
 
     /* 6. Panel timing MSA registers (msm_dp_panel_timing_cfg) */
     h_total = timing->h_active + timing->h_blank;
@@ -2100,7 +2192,7 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
     a740_dp_calc_tu_parameters(a740_dp_rate_code_to_khz(st->active_link_rate),
                                timing->pixel_clk_khz,
                                timing->h_active, timing->h_blank,
-                               st->active_lanes, 24U, &tu);
+                               st->active_lanes, bpp, &tu);
 
     dp_tu    = (uint32_t)tu.tu_size_minus1;
     valid_b1 = (uint32_t)tu.valid_boundary_link | ((uint32_t)tu.delay_start_link << 16);
@@ -2166,6 +2258,10 @@ void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st)
     st->link_trained = 0U;
     st->connected = 0U;
     st->edid_len = 0U;
+    st->ds_port_present = 0U;
+    for (uint32_t i = 0U; i < 4U; i++) st->ds_port_caps[i] = 0U;
+    st->dprx_feature_enum = 0U;
+    st->vsc_sdp_colorimetry_supported = 0U;
 }
 
 /* ============================================================================
@@ -2579,6 +2675,14 @@ void a740_dpu9_dp_disable(const A740_DP_HW_IO *io)
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH,
             (1U << 2) | (1U << 18) | (1U << 8) | (1U << 9) |
             (1U << 17) | (1U << 23) | (1U << 31));
+}
+
+void a740_dpu9_dp_flush_periph(const A740_DP_HW_IO *io)
+{
+    if (!io) return;
+    /* Latch buffered DPTX SDP / InfoFrame updates under DP_MAINLINK_FLUSH_MODE_SDE_PERIPH. */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_PERIPH_FLUSH, (1U << 0));
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH, (1U << 30));
 }
 
 #endif /* A740_DP_HW_CORE_IMPL_GUARD */

@@ -231,10 +231,12 @@ int a740_dp_parse_edid_preferred(const uint8_t *edid, size_t len, A740_DP_TIMING
     return 0;
 }
 
-int a740_dp_timing_fits_hw(const A740_DP_TIMING *t, uint8_t link_rate_code, uint8_t lanes)
+int a740_dp_timing_fits_bpp(const A740_DP_TIMING *t, uint8_t link_rate_code, uint8_t lanes,
+                            uint8_t bpp, uint32_t hdmi_max_tmds_mhz)
 {
     uint32_t lclk_khz;
-    if (!t || t->h_active == 0U || t->v_active == 0U || t->pixel_clk_khz == 0U) {
+    if (!t || t->h_active == 0U || t->v_active == 0U || t->pixel_clk_khz == 0U ||
+        (bpp != 24U && bpp != 30U)) {
         return 0;
     }
     if (t->h_active > 4096U || t->v_active > 2160U) {
@@ -247,11 +249,26 @@ int a740_dp_timing_fits_hw(const A740_DP_TIMING *t, uint8_t link_rate_code, uint
     if (lclk_khz == 0U || lanes == 0U || lanes > 4U) {
         return 0;
     }
-    /* Uncompressed 8bpc RGB (24 bpp) vs available 8b/10b link symbol bandwidth */
-    if ((uint64_t)t->pixel_clk_khz * 24ULL > (uint64_t)lclk_khz * 8ULL * (uint64_t)lanes) {
+    /* Uncompressed RGB (24 or 30 bpp) vs available 8b/10b link symbol bandwidth */
+    if ((uint64_t)t->pixel_clk_khz * (uint64_t)bpp > (uint64_t)lclk_khz * 8ULL * (uint64_t)lanes) {
         return 0;
     }
+    /* DP->HDMI protocol converter TMDS clock ceiling (e.g. 600 MHz for HDMI 2.0):
+     * 8 bpc uses 1.0x pixel clock; 10 bpc uses 1.25x pixel clock. */
+    if (hdmi_max_tmds_mhz > 0U) {
+        uint64_t tmds_khz = (bpp == 30U)
+                          ? (((uint64_t)t->pixel_clk_khz * 5ULL + 3ULL) / 4ULL)
+                          : (uint64_t)t->pixel_clk_khz;
+        if (tmds_khz > (uint64_t)hdmi_max_tmds_mhz * 1000ULL) {
+            return 0;
+        }
+    }
     return 1;
+}
+
+int a740_dp_timing_fits_hw(const A740_DP_TIMING *t, uint8_t link_rate_code, uint8_t lanes)
+{
+    return a740_dp_timing_fits_bpp(t, link_rate_code, lanes, 24U, 0U);
 }
 
 static void dp_append_mode_unique(A740_DP_TIMING *modes, uint32_t *count, uint32_t max_modes,
@@ -792,6 +809,174 @@ uint32_t a740_dp_audio_safe_to_exit_level(uint8_t lanes)
     }
 }
 
+uint16_t a740_dp_edid_lum_raw_to_nits(uint8_t raw)
+{
+    /* CTA-861-G: L = 50 * 2^(raw / 32), encoded without floating point. */
+    static const uint16_t kPow2Q10[32] = {
+        1024U, 1046U, 1069U, 1093U, 1117U, 1141U, 1166U, 1192U,
+        1218U, 1244U, 1272U, 1299U, 1328U, 1357U, 1387U, 1417U,
+        1448U, 1480U, 1512U, 1545U, 1579U, 1614U, 1649U, 1685U,
+        1722U, 1760U, 1798U, 1838U, 1878U, 1919U, 1961U, 2004U
+    };
+    uint32_t int_exp = (uint32_t)raw >> 5;
+    uint32_t frac = (uint32_t)raw & 31U;
+    uint32_t nits;
+    if (raw == 0U) return 0U;
+    nits = (50U * (uint32_t)kPow2Q10[frac] + 512U) >> 10;
+    if (int_exp >= 10U) return 10000U;
+    nits <<= int_exp;
+    return (nits > 10000U) ? 10000U : (uint16_t)nits;
+}
+
+int a740_dp_parse_edid_hdr(const uint8_t *edid, size_t len, A740_DP_HDR_CAPS *out)
+{
+    static const uint8_t kEdidHdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+    uint8_t edid14_10bpc = 0U;
+    uint8_t hdmi_dc_30bit = 0U;
+    uint32_t hdmi14_tmds = 0U;
+    uint32_t hdmi20_tmds = 0U;
+
+    if (!edid || len < 128U || !out) return -1;
+    {
+        uint8_t *p = (uint8_t *)out;
+        for (size_t i = 0; i < sizeof(*out); i++) p[i] = 0U;
+    }
+    for (unsigned i = 0U; i < 8U; i++) {
+        if (edid[i] != kEdidHdr[i]) return -2;
+    }
+    if (dp_edid_checksum(edid) != 0U) return -3;
+
+    /* EDID 1.4+ digital input byte 20 bits[6:4]: 3=10bpc, 4=12bpc, 5=14bpc, 6=16bpc */
+    if (edid[18] == 1U && edid[19] >= 4U && (edid[20] & 0x80U) != 0U) {
+        uint8_t depth = (uint8_t)((edid[20] >> 4) & 0x07U);
+        if (depth >= 3U && depth <= 6U) {
+            edid14_10bpc = 1U;
+        }
+    }
+
+    uint8_t ext_count = edid[126];
+    size_t max_ext = (len / 128U) - 1U;
+    size_t scan_ext = (ext_count < max_ext) ? (size_t)ext_count : max_ext;
+
+    for (size_t blk = 1U; blk <= scan_ext; blk++) {
+        const uint8_t *ext = edid + blk * 128U;
+        if (ext[0] != A740_DP_EDID_EXT_CTA || dp_edid_checksum(ext) != 0U) {
+            continue;
+        }
+        uint8_t rev = ext[1];
+        uint8_t dtd_off = ext[2];
+        if (rev >= 3U && dtd_off > 4U && dtd_off <= 127U) {
+            size_t pos = 4U;
+            while (pos < (size_t)dtd_off) {
+                uint8_t hdr = ext[pos++];
+                uint8_t tag = (uint8_t)((hdr >> 5) & 0x07U);
+                uint8_t db_len = (uint8_t)(hdr & 0x1FU);
+                if (pos + (size_t)db_len > (size_t)dtd_off) {
+                    break;
+                }
+                if (tag == DP_CTA_TAG_VSDB && db_len >= 3U) {
+                    if (ext[pos] == 0x03U && ext[pos + 1U] == 0x0CU && ext[pos + 2U] == 0x00U) {
+                        if (db_len >= 6U && (ext[pos + 5U] & 0x10U) != 0U) {
+                            hdmi_dc_30bit = 1U;
+                        }
+                        if (db_len >= 7U && ext[pos + 6U] > 0U) {
+                            hdmi14_tmds = (uint32_t)ext[pos + 6U] * 5U;
+                        }
+                    } else if (ext[pos] == 0xD8U && ext[pos + 1U] == 0x5DU && ext[pos + 2U] == 0xC4U) {
+                        if (db_len >= 5U && ext[pos + 4U] > 0U) {
+                            hdmi20_tmds = (uint32_t)ext[pos + 4U] * 5U;
+                        }
+                    }
+                } else if (tag == DP_CTA_TAG_EXTENDED && db_len >= 1U) {
+                    uint8_t ext_tag = ext[pos];
+                    if (ext_tag == DP_CTA_EXT_COLORIMETRY && db_len >= 3U) {
+                        out->has_cta_colorimetry = 1U;
+                        out->bt2020_rgb = (ext[pos + 1U] & 0x80U) ? 1U : 0U;
+                        out->bt2020_ycc = (ext[pos + 1U] & 0x60U) ? 1U : 0U;
+                    } else if (ext_tag == DP_CTA_EXT_HDR_STATIC_META && db_len >= 3U) {
+                        out->has_hdr_static_meta = 1U;
+                        out->eotf_mask = ext[pos + 1U];
+                        out->static_meta_type1 = (ext[pos + 2U] & 0x01U) ? 1U : 0U;
+                        out->max_lum_raw = (db_len >= 4U) ? ext[pos + 3U] : 0U;
+                        out->max_fall_raw = (db_len >= 5U) ? ext[pos + 4U] : 0U;
+                        out->min_lum_raw = (db_len >= 6U) ? ext[pos + 5U] : 0U;
+                    }
+                }
+                pos += (size_t)db_len;
+            }
+        }
+    }
+
+    out->hdmi_max_tmds_mhz = (hdmi20_tmds != 0U) ? hdmi20_tmds : hdmi14_tmds;
+    out->supports_10bpc_rgb = (edid14_10bpc || hdmi_dc_30bit) ? 1U : 0U;
+    out->supports_hdr10 = (out->bt2020_rgb &&
+                           (out->eotf_mask & DP_HDR_EOTF_CAP_PQ) != 0U &&
+                           out->static_meta_type1 &&
+                           out->supports_10bpc_rgb) ? 1U : 0U;
+    return 0;
+}
+
+static void dp_pack_sdp_payload_32(const uint8_t db[32], uint32_t out_words[8])
+{
+    for (unsigned i = 0U; i < 8U; i++) {
+        out_words[i] = ((uint32_t)db[i * 4U + 0U]) |
+                       ((uint32_t)db[i * 4U + 1U] << 8) |
+                       ((uint32_t)db[i * 4U + 2U] << 16) |
+                       ((uint32_t)db[i * 4U + 3U] << 24);
+    }
+}
+
+int a740_dp_build_vsc_sdp(uint8_t bpc, uint8_t bt2020_rgb, uint32_t out_sdp[10])
+{
+    uint8_t db[32];
+    if (!out_sdp || (bpc != 8U && bpc != 10U)) return -1;
+    for (unsigned i = 0U; i < sizeof(db); i++) db[i] = 0U;
+
+    a740_dp_pack_sdp_header(0x00U, DP_SDP_TYPE_VSC, DP_VSC_SDP_REV_COLORIMETRY,
+                            DP_VSC_SDP_LEN_COLORIMETRY, &out_sdp[0]);
+    /* DP 1.4 Table 2-117: DB16 = (pixel_encoding << 4) | colorimetry; DB17 = (range << 7) | bpc */
+    db[16] = bt2020_rgb ? DP_VSC_COLORIMETRY_BT2020_RGB : DP_VSC_COLORIMETRY_SRGB;
+    db[17] = (bpc == 10U) ? DP_VSC_BPC_10 : DP_VSC_BPC_8;
+    dp_pack_sdp_payload_32(db, &out_sdp[2]);
+    return 0;
+}
+
+static void dp_put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+int a740_dp_build_drm_infoframe_sdp(const A740_DP_HDR_METADATA *meta, uint32_t out_sdp[10])
+{
+    uint8_t db[32];
+    if (!meta || !out_sdp) return -1;
+    for (unsigned i = 0U; i < sizeof(db); i++) db[i] = 0U;
+
+    /* DP 1.4 InfoFrame SDP header for CTA-861 Dynamic Range and Mastering (0x87) */
+    a740_dp_pack_sdp_header(0x00U, DP_SDP_TYPE_DRM_INFOFRAME, 0x1DU, (uint8_t)(0x13U << 2),
+                            &out_sdp[0]);
+    db[0] = DP_DRM_INFOFRAME_VERSION;
+    db[1] = DP_DRM_INFOFRAME_LENGTH;
+    db[2] = meta->eotf;
+    db[3] = 0x00U; /* Static Metadata Descriptor ID = Type 1 */
+    /* CTA-861-G Table 30 primary order is G, B, R, W (D3DDDI is R, G, B, W!) */
+    dp_put_le16(&db[4],  meta->green[0]);
+    dp_put_le16(&db[6],  meta->green[1]);
+    dp_put_le16(&db[8],  meta->blue[0]);
+    dp_put_le16(&db[10], meta->blue[1]);
+    dp_put_le16(&db[12], meta->red[0]);
+    dp_put_le16(&db[14], meta->red[1]);
+    dp_put_le16(&db[16], meta->white[0]);
+    dp_put_le16(&db[18], meta->white[1]);
+    dp_put_le16(&db[20], meta->max_mastering_lum);
+    dp_put_le16(&db[22], meta->min_mastering_lum);
+    dp_put_le16(&db[24], meta->max_cll);
+    dp_put_le16(&db[26], meta->max_fall);
+    dp_pack_sdp_payload_32(db, &out_sdp[2]);
+    return 0;
+}
+
 /* Pull in freestanding 1:1 Linux-mainline hardware core (compiles in both KMD & host tests) */
 #include "dp_hw_core.c"
 
@@ -807,6 +992,9 @@ static KSPIN_LOCK       g_DpIpcLock;
 static BOOLEAN          g_DpIpcInit = FALSE;
 static volatile ULONG   g_DpPendingPacked = 0u;
 static volatile BOOLEAN g_DpHasPending = FALSE;
+static BOOLEAN          g_DpHasPendingHdr = FALSE;
+static BOOLEAN          g_DpHasPendingHdrRefresh = FALSE;
+static A740_DP_HDR_METADATA g_DpPendingHdrMeta;
 static volatile LONG    g_DpHpdBounceHidden = 0;
 static KEVENT           g_DpWorkEvent;
 static KEVENT           g_DpStopEvent;
@@ -1377,6 +1565,7 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     edidLen >= 128U) {
                     g_DpState.edid_len = edidLen;
                     (void)a740_dp_parse_edid_audio(g_DpState.edid, edidLen, &g_DpState.audio_caps);
+                    (void)a740_dp_parse_edid_hdr(g_DpState.edid, edidLen, &g_DpState.hdr_caps);
                 }
                 g_DpState.supported_mode_count = a740_dp_build_supported_modes(
                     g_DpState.edid, g_DpState.edid_len,
@@ -1403,6 +1592,7 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     RtlCopyMemory(g_DpState.edid, newEdid, newLen);
                     g_DpState.edid_len = newLen;
                     (void)a740_dp_parse_edid_audio(g_DpState.edid, newLen, &g_DpState.audio_caps);
+                    (void)a740_dp_parse_edid_hdr(g_DpState.edid, newLen, &g_DpState.hdr_caps);
                     g_DpState.supported_mode_count = a740_dp_build_supported_modes(
                         g_DpState.edid, g_DpState.edid_len,
                         g_DpState.active_link_rate, g_DpState.active_lanes,
@@ -1499,9 +1689,23 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                         edidLen >= 128U) {
                         g_DpState.edid_len = edidLen;
                         (void)a740_dp_parse_edid_audio(g_DpState.edid, edidLen, &g_DpState.audio_caps);
+                        (void)a740_dp_parse_edid_hdr(g_DpState.edid, edidLen, &g_DpState.hdr_caps);
                     } else {
                         g_DpState.edid_len = 0U;
+                        RtlZeroMemory(&g_DpState.hdr_caps, sizeof(g_DpState.hdr_caps));
                     }
+                    RtlZeroMemory(&g_DpState.color_cfg, sizeof(g_DpState.color_cfg));
+                    LogPrint("dp: HDR caps bt2020=%u eotf=0x%02x sm1=%u bpc10=%u hdr10=%u vscSup=%u feat2210=0x%02x ds=%u(%02x.%02x.%02x.%02x) maxLum=%u maxFall=%u hdmiMaxTmds=%uMHz\n",
+                             g_DpState.hdr_caps.bt2020_rgb, g_DpState.hdr_caps.eotf_mask,
+                             g_DpState.hdr_caps.static_meta_type1, g_DpState.hdr_caps.supports_10bpc_rgb,
+                             g_DpState.hdr_caps.supports_hdr10,
+                             g_DpState.vsc_sdp_colorimetry_supported, g_DpState.dprx_feature_enum,
+                             g_DpState.ds_port_present,
+                             g_DpState.ds_port_caps[0], g_DpState.ds_port_caps[1],
+                             g_DpState.ds_port_caps[2], g_DpState.ds_port_caps[3],
+                             (ULONG)a740_dp_edid_lum_raw_to_nits(g_DpState.hdr_caps.max_lum_raw),
+                             (ULONG)a740_dp_edid_lum_raw_to_nits(g_DpState.hdr_caps.max_fall_raw),
+                             g_DpState.hdr_caps.hdmi_max_tmds_mhz);
                     g_DpState.supported_mode_count = a740_dp_build_supported_modes(
                         g_DpState.edid, g_DpState.edid_len,
                         g_DpState.active_link_rate, g_DpState.active_lanes,
@@ -1591,6 +1795,8 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
     }
 }
 
+static NTSTATUS DpRefreshColorSdps(const char *Tag, PBOOLEAN OutUpdatedHw);
+
 static KSTART_ROUTINE DpWorkerThread;
 static VOID DpWorkerThread(PVOID Ctx)
 {
@@ -1606,19 +1812,43 @@ static VOID DpWorkerThread(PVOID Ctx)
             KIRQL irql;
             ULONG packed = 0u;
             BOOLEAN have = FALSE;
+            BOOLEAN haveHdr = FALSE;
+            BOOLEAN haveHdrRefresh = FALSE;
+            A740_DP_HDR_METADATA pendingHdr;
             A740_DP_ALTMODE_EVENT ev;
 
+            RtlZeroMemory(&pendingHdr, sizeof(pendingHdr));
             KeAcquireSpinLock(&g_DpIpcLock, &irql);
             if (g_DpHasPending) {
                 packed = g_DpPendingPacked;
                 g_DpHasPending = FALSE;
                 have = TRUE;
             }
+            if (g_DpHasPendingHdr) {
+                pendingHdr = g_DpPendingHdrMeta;
+                g_DpHasPendingHdr = FALSE;
+                haveHdr = TRUE;
+            }
+            if (g_DpHasPendingHdrRefresh) {
+                g_DpHasPendingHdrRefresh = FALSE;
+                haveHdrRefresh = TRUE;
+            }
             KeReleaseSpinLock(&g_DpIpcLock, irql);
 
-            if (!have) break;
-            if (a740_dp_altmode_unpack((uint32_t)packed, &ev) == 0) {
+            if (!have && !haveHdr && !haveHdrRefresh) break;
+            if (have && a740_dp_altmode_unpack((uint32_t)packed, &ev) == 0) {
                 DpProcessAltModeEvent(&ev);
+            }
+            if (haveHdr) {
+                (void)DpUpdateHdrMetadata(&pendingHdr);
+            }
+            if (haveHdrRefresh) {
+                BOOLEAN updatedHw = FALSE;
+                (void)DpRefreshColorSdps("vblank", &updatedHw);
+                if (updatedHw) {
+                    BOOLEAN flushed = DispDpFlushPeriph();
+                    LogPrint("dp: HDR SDP periphFlush [vblank] -> %u\n", flushed ? 1U : 0U);
+                }
             }
         }
     }
@@ -1669,6 +1899,9 @@ VOID DpInitAndProbe(VOID)
         KeInitializeEvent(&g_DpStopEvent, NotificationEvent, FALSE);
         g_DpHasPending = FALSE;
         g_DpPendingPacked = 0u;
+        g_DpHasPendingHdr = FALSE;
+        g_DpHasPendingHdrRefresh = FALSE;
+        RtlZeroMemory(&g_DpPendingHdrMeta, sizeof(g_DpPendingHdrMeta));
         g_DpIpcInit = TRUE;
     } else {
         KeClearEvent(&g_DpStopEvent);
@@ -1815,12 +2048,193 @@ static BOOLEAN DpVerifyDispCcClocksLive(BOOLEAN RequireLinkBranch)
     return live;
 }
 
+BOOLEAN DpGetHdrCaps(A740_DP_HDR_CAPS *OutCaps)
+{
+    if (OutCaps == NULL) return FALSE;
+    RtlZeroMemory(OutCaps, sizeof(*OutCaps));
+    if (!g_DpLockInit || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    if (!g_DpState.connected) {
+        KeReleaseMutex(&g_DpLock, FALSE);
+        return FALSE;
+    }
+    *OutCaps = g_DpState.hdr_caps;
+    if (!g_DpState.vsc_sdp_colorimetry_supported) {
+        OutCaps->supports_hdr10 = 0U;
+    }
+    KeReleaseMutex(&g_DpLock, FALSE);
+    return TRUE;
+}
+
+NTSTATUS DpSetColorConfig(uint8_t bpc, uint8_t bt2020_rgb, uint8_t hdr10_active,
+                          const A740_DP_HDR_METADATA *meta)
+{
+    uint8_t normBpc = (bpc == 10U) ? 10U : 8U;
+    uint8_t normBt2020 = bt2020_rgb ? 1U : 0U;
+    uint8_t normHdr = (hdr10_active && normBt2020) ? 1U : 0U;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    g_DpState.color_cfg.bpc = normBpc;
+    g_DpState.color_cfg.bt2020_rgb = normBt2020;
+    g_DpState.color_cfg.hdr10_active = normHdr;
+    if (normHdr && meta != NULL && meta->valid) {
+        g_DpState.color_cfg.hdr_meta = *meta;
+    } else if (!normHdr) {
+        RtlZeroMemory(&g_DpState.color_cfg.hdr_meta, sizeof(g_DpState.color_cfg.hdr_meta));
+    }
+    KeReleaseMutex(&g_DpLock, FALSE);
+
+    LogPrint("dp: color cfg bpc=%u bt2020=%u hdr10=%u meta=%u eotf=%u maxLum=%u maxCll=%u maxFall=%u\n",
+             normBpc, normBt2020, normHdr,
+             (meta != NULL && meta->valid) ? 1U : 0U,
+             (meta != NULL) ? meta->eotf : 0U,
+             (meta != NULL) ? meta->max_mastering_lum : 0U,
+             (meta != NULL) ? meta->max_cll : 0U,
+             (meta != NULL) ? meta->max_fall : 0U);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS DpUpdateHdrMetadata(const A740_DP_HDR_METADATA *meta)
+{
+    DP_KERNEL_IO_CTX kctx;
+    A740_DP_HW_IO io;
+    A740_DP_HDR_METADATA nextMeta;
+    BOOLEAN updatedHw = FALSE;
+    BOOLEAN metaChanged = FALSE;
+    uint8_t bpc = 8U;
+    int useVsc = 0;
+    int sendDrmIf = 0;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    RtlZeroMemory(&nextMeta, sizeof(nextMeta));
+    if (meta != NULL && meta->valid) {
+        nextMeta = *meta;
+    }
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    metaChanged = (RtlCompareMemory(&g_DpState.color_cfg.hdr_meta, &nextMeta,
+                                    sizeof(nextMeta)) != sizeof(nextMeta))
+                      ? TRUE : FALSE;
+    g_DpState.color_cfg.hdr_meta = nextMeta;
+    bpc = (g_DpState.color_cfg.bpc == 10U) ? 10U : 8U;
+    useVsc = ((g_DpState.color_cfg.bt2020_rgb || g_DpState.color_cfg.hdr10_active) &&
+              g_DpState.vsc_sdp_colorimetry_supported) ? 1 : 0;
+    sendDrmIf = (useVsc && g_DpState.color_cfg.hdr10_active && g_DpState.color_cfg.hdr_meta.valid) ? 1 : 0;
+    if (metaChanged && g_DpState.hw_present && g_DpState.connected &&
+        g_DpState.link_trained && g_DpState.stream_active && DpVerifyDispCcClocksLive(TRUE)) {
+        DpKernelIoOpen(&kctx, &io);
+        dp_ctrl_program_color_sdps(&io, &g_DpState, bpc, useVsc, sendDrmIf);
+        DpKernelIoClose(&kctx);
+        updatedHw = TRUE;
+    }
+    KeReleaseMutex(&g_DpLock, FALSE);
+
+    if (updatedHw) {
+        BOOLEAN flushed = DispDpFlushPeriph();
+        LogPrint("dp: HDR SDP updated (vsc=%d drmIf=%d bpc=%u eotf=%u maxLum=%u maxCll=%u maxFall=%u periphFlush=%u)\n",
+                 useVsc, sendDrmIf, bpc,
+                 nextMeta.eotf,
+                 nextMeta.max_mastering_lum,
+                 nextMeta.max_cll,
+                 nextMeta.max_fall,
+                 flushed ? 1U : 0U);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DpRefreshColorSdps(const char *Tag, PBOOLEAN OutUpdatedHw)
+{
+    DP_KERNEL_IO_CTX kctx;
+    A740_DP_HW_IO io;
+    BOOLEAN updatedHw = FALSE;
+    uint8_t bpc = 8U;
+    int useVsc = 0;
+    int sendDrmIf = 0;
+    uint32_t cfgCtrl = 0U, misc = 0U, mlCtrl = 0U, sdp1 = 0U, sdp2 = 0U;
+    uint32_t g0_0 = 0U, g0_1 = 0U, g0_6 = 0U, g1_0 = 0U, g1_1 = 0U, g1_2 = 0U;
+
+    if (OutUpdatedHw != NULL) {
+        *OutUpdatedHw = FALSE;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    bpc = (g_DpState.color_cfg.bpc == 10U) ? 10U : 8U;
+    useVsc = ((g_DpState.color_cfg.bt2020_rgb || g_DpState.color_cfg.hdr10_active) &&
+              g_DpState.vsc_sdp_colorimetry_supported) ? 1 : 0;
+    sendDrmIf = (useVsc && g_DpState.color_cfg.hdr10_active && g_DpState.color_cfg.hdr_meta.valid) ? 1 : 0;
+    if ((useVsc || sendDrmIf) && g_DpState.hw_present && g_DpState.connected &&
+        g_DpState.link_trained && g_DpState.stream_active && DpVerifyDispCcClocksLive(TRUE)) {
+        DpKernelIoOpen(&kctx, &io);
+        dp_ctrl_program_color_sdps(&io, &g_DpState, bpc, useVsc, sendDrmIf);
+        cfgCtrl = dp_link_rd(&io, DP_LINK_CONFIGURATION_CTRL);
+        misc = dp_link_rd(&io, DP_LINK_MISC1_MISC0);
+        mlCtrl = dp_link_rd(&io, DP_LINK_MAINLINK_CTRL);
+        sdp1 = dp_link_rd(&io, REG_DP_SDP_CFG);
+        sdp2 = dp_link_rd(&io, REG_DP_SDP_CFG2);
+        g0_0 = dp_link_rd(&io, REG_DP_GENERIC0_0);
+        g0_1 = dp_link_rd(&io, REG_DP_GENERIC0_1);
+        g0_6 = dp_link_rd(&io, REG_DP_GENERIC0_6);
+        g1_0 = dp_link_rd(&io, REG_DP_GENERIC1_0);
+        g1_1 = dp_link_rd(&io, REG_DP_GENERIC1_1);
+        g1_2 = dp_link_rd(&io, REG_DP_GENERIC1_2);
+        DpKernelIoClose(&kctx);
+        updatedHw = TRUE;
+    }
+    KeReleaseMutex(&g_DpLock, FALSE);
+
+    if (OutUpdatedHw != NULL) {
+        *OutUpdatedHw = updatedHw;
+    }
+    if (updatedHw) {
+        LogPrint("dp: HDR SDP refreshed [%s] (vsc=%d drmIf=%d bpc=%u cfgCtrl=0x%x misc=0x%x mlCtrl=0x%x sdp=0x%x/0x%x g0=%08x.%08x.db16=%08x g1=%08x.%08x.%08x)\n",
+                 (Tag != NULL) ? Tag : "?", useVsc, sendDrmIf, bpc,
+                 cfgCtrl, misc, mlCtrl, sdp1, sdp2,
+                 g0_0, g0_1, g0_6, g1_0, g1_1, g1_2);
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID DpQueueHdrSdpRefresh(VOID)
+{
+    KIRQL irql;
+    if (!g_DpIpcInit) return;
+    KeAcquireSpinLock(&g_DpIpcLock, &irql);
+    g_DpHasPendingHdrRefresh = TRUE;
+    KeReleaseSpinLock(&g_DpIpcLock, irql);
+    KeSetEvent(&g_DpWorkEvent, IO_NO_INCREMENT, FALSE);
+}
+
+VOID DpQueueHdrMetadataUpdate(const A740_DP_HDR_METADATA *meta)
+{
+    KIRQL irql;
+    if (!g_DpIpcInit) return;
+    KeAcquireSpinLock(&g_DpIpcLock, &irql);
+    if (meta != NULL && meta->valid) {
+        g_DpPendingHdrMeta = *meta;
+    } else {
+        RtlZeroMemory(&g_DpPendingHdrMeta, sizeof(g_DpPendingHdrMeta));
+    }
+    g_DpHasPendingHdr = TRUE;
+    KeReleaseSpinLock(&g_DpIpcLock, irql);
+    KeSetEvent(&g_DpWorkEvent, IO_NO_INCREMENT, FALSE);
+}
+
 NTSTATUS DpStartVideoStream(const A740_DP_TIMING *Timing)
 {
     DP_KERNEL_IO_CTX kctx;
     A740_DP_HW_IO io;
     int rc;
     BOOLEAN enableAudio = FALSE;
+    BOOLEAN needHdrSdpRefresh = FALSE;
 
     if (Timing == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) {
         return STATUS_INVALID_DEVICE_STATE;
@@ -1836,6 +2250,8 @@ NTSTATUS DpStartVideoStream(const A740_DP_TIMING *Timing)
     rc = a740_dp_ctrl_on_stream(&io, &g_DpState, Timing);
     enableAudio = (rc == 0 && (g_DpState.audio_caps.basic_audio || g_DpState.audio_caps.max_lpcm_channels > 0U))
                       ? TRUE : FALSE;
+    needHdrSdpRefresh = (rc == 0 && (g_DpState.color_cfg.bt2020_rgb || g_DpState.color_cfg.hdr10_active))
+                            ? TRUE : FALSE;
     DpKernelIoClose(&kctx);
     KeReleaseMutex(&g_DpLock, FALSE);
 
@@ -1851,6 +2267,12 @@ NTSTATUS DpStartVideoStream(const A740_DP_TIMING *Timing)
 
     if (enableAudio) {
         (VOID)DpAudioConfigure(48000U, 2U, 16U, TRUE);
+    }
+    if (needHdrSdpRefresh) {
+        /* Re-assert GEN0/GEN1 color SDPs and SDP_CFG3 on top of finalized audio SDP_CFG;
+         * caller (DispDpPipelineEnable) immediately invokes a740_dpu9_dp_setup_pipeline(),
+         * which asserts CTL_2 PERIPH_FLUSH. */
+        (VOID)DpRefreshColorSdps("post-audio", NULL);
     }
     return STATUS_SUCCESS;
 }

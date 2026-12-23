@@ -364,4 +364,5 @@ void a740_dpu9_dp_flip_dual_ubwc(const A740_DP_HW_IO *io, uint32_t base_iova,
                                  int dual_lm, int full_setup);
 uint32_t a740_dpu9_dp_observe_ubwc_errors(const A740_DP_HW_IO *io, int dual_lm,
                                           A740_UBWC_ERR_STATE *err_state);
+void a740_dpu9_dp_flush_periph(const A740_DP_HW_IO *io);
 void a740_dpu9_dp_disable(const A740_DP_HW_IO *io);

@@ -952,6 +952,14 @@ static void test_dpu9_intf0_pipeline(void)
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] == (1U << 2));
     assert(hw.mdp_target0_writes == 0U);
 
+    /* Peripheral flush for post-audio / VBlank SDP updates */
+    hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_PERIPH_FLUSH) / 4U] = 0U;
+    hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] = 0U;
+    a740_dpu9_dp_flush_periph(&io);
+    assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_PERIPH_FLUSH) / 4U] == 1U);
+    assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] == (1U << 30));
+    assert(hw.mdp_target0_writes == 0U);
+
     /* Clean disable (verifies INTF_STATUS==0 poll + CTL_SW_RESET BEFORE clearing CTL_2!) */
     a740_dpu9_dp_disable(&io);
     assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN) / 4U] == 0U);
@@ -1357,6 +1365,164 @@ static void test_displayid_block2_dual_mode_edid(void)
     printf("[PASS] Test 9: 384B DisplayID Block 2 (real 1080p240 on 4-lane, clean 1080p144 cap on 2-lane HDMI)\n");
 }
 
+static void test_dp_hdr10_sdp_and_bandwidth(void)
+{
+    /* Real LHC9116 (P245MS PRO) 384-byte EDID captured over USB-C -> HDMI 2.0 dock */
+    static const uint8_t kLhc9116Edid[384] = {
+        0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x31,0x03,0x16,0x91,0x00,0x00,0x00,0x00,
+        0x12,0x23,0x01,0x03,0x80,0x36,0x1f,0x78,0x2b,0x7c,0xe1,0xb1,0x4c,0x33,0xbb,0x26,
+        0x10,0x50,0x54,0x25,0x6b,0x80,0xd1,0xc0,0x71,0x4f,0x81,0x40,0x81,0x80,0x81,0xc0,
+        0xb3,0x00,0xa9,0xc0,0x01,0x01,0x6a,0x5e,0x00,0xa0,0xa0,0xa0,0x29,0x50,0x30,0x20,
+        0x35,0x00,0x1e,0x2f,0x21,0x00,0x00,0x1a,0x00,0x00,0x00,0xfd,0x02,0x30,0x69,0x1e,
+        0xff,0xa0,0x00,0x0a,0x20,0x20,0x20,0x20,0x20,0x20,0x00,0x00,0x00,0xfc,0x00,0x50,
+        0x32,0x34,0x35,0x4d,0x53,0x20,0x50,0x52,0x4f,0x0a,0x20,0x20,0x00,0x00,0x00,0xff,
+        0x00,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x02,0x36,
+        0x02,0x03,0x38,0xf1,0x4a,0x01,0x02,0x03,0x04,0x90,0x3f,0x1f,0x11,0x12,0x13,0x23,
+        0x09,0x07,0x07,0x83,0x01,0x00,0x00,0x67,0x03,0x0c,0x00,0x20,0x00,0x18,0x42,0x6d,
+        0xd8,0x5d,0xc4,0x01,0x78,0x80,0x61,0x00,0x00,0x00,0xc1,0x64,0x21,0xe3,0x05,0xe3,
+        0x01,0xe6,0x06,0x07,0x01,0x8f,0x8a,0x00,0x70,0xc2,0x00,0xa0,0xa0,0xa0,0x55,0x50,
+        0x30,0x20,0x35,0x00,0x1e,0x2f,0x21,0x00,0x00,0x1a,0x02,0x3a,0x80,0x18,0x71,0x38,
+        0x2d,0x40,0x58,0x2c,0x45,0x00,0x1e,0x2f,0x21,0x00,0x00,0x1a,0x34,0xe3,0x00,0xa0,
+        0xa0,0xa0,0x2d,0x50,0x30,0x20,0x35,0x00,0x1e,0x2f,0x21,0x00,0x00,0x1a,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x4d,
+        0x5e,0xde,0xfe,0x00,0x20,0x90,0x88,0xef,0xff,0xff,0x4e,0xf4,0x40,0x00,0x00,0xff,
+        0xff,0xff,0xbd,0x00,0x00,0x1e,0x08,0xcb,0xf7,0xff,0xff,0x43,0x10,0x00,0xa8,0xcf,
+        0x6f,0x7d,0xdf,0x00,0x00,0x10,0x80,0xef,0xb7,0xff,0x7f,0xb8,0x80,0x60,0x03,0xdf,
+        0xfb,0xdf,0x6d,0x00,0x40,0x02,0x08,0xbb,0xbd,0xcf,0xff,0x0b,0x02,0x00,0x88,0xff,
+        0x47,0xee,0xff,0x1c,0x20,0x52,0xc1,0x2f,0xef,0xff,0xfb,0x82,0x0b,0x82,0x40,0xdf,
+        0xff,0xff,0xfb,0x00,0x40,0x04,0x00,0xe9,0xf4,0xff,0xff,0x48,0x00,0x00,0x88,0xdb,
+        0x55,0xdf,0x77,0x00,0x00,0x12,0x00,0xff,0x9e,0xfe,0x3f,0x88,0x00,0x02,0x03,0xef,
+        0xdf,0xcf,0xef,0x24,0x01,0x75,0x00,0xed,0xf6,0xef,0x1f,0x02,0x00,0x10,0x8a,0xee,
+    };
+    A740_DP_HDR_CAPS hdr;
+    A740_DP_TIMING qhd120 = { 2560U, 160U, 48U, 32U, 1440U, 85U, 3U, 5U, 497760U, 120U, 1U, 0U };
+    A740_DP_TIMING qhd60  = { 2560U, 160U, 48U, 32U, 1440U, 41U, 3U, 5U, 241700U,  60U, 1U, 0U };
+    A740_DP_TIMING fhd120 = { 1920U, 280U, 88U, 44U, 1080U, 45U, 4U, 5U, 297000U, 120U, 1U, 1U };
+    uint32_t vsc[10], drm[10];
+    A740_DP_HDR_METADATA meta;
+    MOCK_HW env;
+    A740_DP_HW_IO io;
+    A740_DP_STATE st;
+
+    assert(a740_dp_parse_edid_hdr(kLhc9116Edid, sizeof(kLhc9116Edid), &hdr) == 0);
+    assert(hdr.bt2020_rgb == 1U);
+    assert(hdr.eotf_mask == 0x07U);
+    assert(hdr.static_meta_type1 == 1U);
+    assert(hdr.supports_10bpc_rgb == 1U);
+    assert(hdr.supports_hdr10 == 1U);
+    assert(hdr.hdmi_max_tmds_mhz == 600U);
+    assert(hdr.max_lum_raw == 143U);
+    assert(hdr.max_fall_raw == 138U);
+    {
+        uint16_t lum = a740_dp_edid_lum_raw_to_nits(143U);
+        assert(lum >= 1100U && lum <= 1115U);
+    }
+
+    /* Bandwidth gating: 2-lane HBR3 + HDMI 2.0 600 MHz */
+    assert(a740_dp_timing_fits_bpp(&qhd120, DP_LINK_RATE_HBR3, 2U, 24U, hdr.hdmi_max_tmds_mhz) == 1);
+    assert(a740_dp_timing_fits_bpp(&qhd120, DP_LINK_RATE_HBR3, 2U, 30U, hdr.hdmi_max_tmds_mhz) == 0);
+    assert(a740_dp_timing_fits_bpp(&qhd60,  DP_LINK_RATE_HBR3, 2U, 30U, hdr.hdmi_max_tmds_mhz) == 1);
+    assert(a740_dp_timing_fits_bpp(&fhd120, DP_LINK_RATE_HBR3, 2U, 30U, hdr.hdmi_max_tmds_mhz) == 1);
+
+    /* VSC SDP: HB1=0x07 HB2=0x05 HB3=0x13, DB16=0x06 (BT.2020 RGB), DB17=0x02 (10bpc full) */
+    assert(a740_dp_build_vsc_sdp(10U, 1U, vsc) == 0);
+    assert(((vsc[0] >> 16) & 0xFFU) == 0x07U);
+    assert(((vsc[1] >> 0)  & 0xFFU) == 0x05U);
+    assert(((vsc[1] >> 16) & 0xFFU) == 0x13U);
+    assert(((vsc[6] >> 0)  & 0xFFU) == 0x06U); /* DB16 */
+    assert(((vsc[6] >> 8)  & 0xFFU) == 0x02U); /* DB17 */
+
+    /* DRM InfoFrame SDP: HB1=0x87 HB2=0x1D HB3=(0x13<<2), G/B/R/W primary order */
+    memset(&meta, 0, sizeof(meta));
+    meta.valid = 1U;
+    meta.eotf = DP_HDR_EOTF_PQ_ST2084;
+    meta.red[0] = 35400U;   meta.red[1] = 14600U;
+    meta.green[0] = 8500U;  meta.green[1] = 39850U;
+    meta.blue[0] = 6550U;   meta.blue[1] = 2300U;
+    meta.white[0] = 15635U; meta.white[1] = 16450U;
+    meta.max_mastering_lum = 1107U;
+    meta.min_mastering_lum = 50U;
+    meta.max_cll = 1000U;
+    meta.max_fall = 400U;
+    assert(a740_dp_build_drm_infoframe_sdp(&meta, drm) == 0);
+    assert(((drm[0] >> 16) & 0xFFU) == 0x87U);
+    assert(((drm[1] >> 0)  & 0xFFU) == 0x1DU);
+    assert(((drm[1] >> 16) & 0xFFU) == (0x13U << 2));
+    assert((drm[2] & 0xFFU) == 0x01U);           /* DB0: version 1 */
+    assert(((drm[2] >> 8) & 0xFFU) == 0x1AU);    /* DB1: length 26 */
+    assert(((drm[2] >> 16) & 0xFFU) == 0x02U);   /* DB2: EOTF PQ ST 2084 */
+    assert((drm[3] & 0xFFFFU) == 8500U);         /* DB4..5: Green X */
+    assert(((drm[3] >> 16) & 0xFFFFU) == 39850U);/* DB6..7: Green Y */
+    assert((drm[4] & 0xFFFFU) == 6550U);         /* DB8..9: Blue X */
+    assert((drm[5] & 0xFFFFU) == 35400U);        /* DB12..13: Red X */
+    assert((drm[6] & 0xFFFFU) == 15635U);        /* DB16..17: White X */
+    assert((drm[7] & 0xFFFFU) == 1107U);         /* DB20..21: Max mastering nits */
+    assert(((drm[7] >> 16) & 0xFFFFU) == 50U);   /* DB22..23: Min mastering 0.0001 nits */
+    assert((drm[8] & 0xFFFFU) == 1000U);         /* DB24..25: MaxCLL */
+    assert(((drm[8] >> 16) & 0xFFFFU) == 400U);  /* DB26..27: MaxFALL */
+
+    /* Stream on_stream programs 10bpc + MISC1[6] + GEN0 + GEN1 (keeping bit 7 clear), then clears for SDR */
+    mock_hw_init(&env, &io);
+    memset(&st, 0, sizeof(st));
+    env.dp[DP_REG_HW_VERSION >> 2] = 0x10050001U;
+    st.link_trained = 1U;
+    st.active_link_rate = DP_LINK_RATE_HBR3;
+    st.active_lanes = 2U;
+    st.dp_hw_version = 0x10050001U;
+    st.hdr_caps = hdr;
+    st.vsc_sdp_colorimetry_supported = 0U;
+    st.color_cfg.bpc = 10U;
+    st.color_cfg.bt2020_rgb = 1U;
+    st.color_cfg.hdr10_active = 1U;
+    st.color_cfg.hdr_meta = meta;
+
+    /* DP 1.4 compliance: refuse BT.2020/HDR10 VSC signaling when DPCD 0x02210[3] is 0 */
+    assert(a740_dp_ctrl_on_stream(&io, &st, &qhd60) == -6);
+    assert((env.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_CONFIGURATION_CTRL) >> 2] & DP_CONFIG_CTRL_SEND_VSC) == 0U);
+    assert((env.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_MISC1_MISC0) >> 2] & DP_MISC1_VSC_SDP_COLORIMETRY) == 0U);
+
+    /* With DPCD 0x02210[3] advertised, bandwidth gate and VSC/DRM InfoFrame SDPs activate.
+     * Pre-seed DP_CONFIG_CTRL_SEND_VSC (bit 7) to verify on_stream always clears it. */
+    st.vsc_sdp_colorimetry_supported = 1U;
+    env.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_CONFIGURATION_CTRL) >> 2] |= DP_CONFIG_CTRL_SEND_VSC;
+    assert(a740_dp_ctrl_on_stream(&io, &st, &qhd120) == -4); /* rejected over 2-lane HBR3 / HDMI 2.0 */
+    assert(a740_dp_ctrl_on_stream(&io, &st, &qhd60) == 0);
+    {
+        uint32_t cfg = env.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_CONFIGURATION_CTRL) >> 2];
+        uint32_t misc = env.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_MISC1_MISC0) >> 2];
+        uint32_t sdp_cfg = env.dp[(SM8550_DP_LINK_OFFSET + REG_DP_SDP_CFG) >> 2];
+        uint32_t sdp_cfg2 = env.dp[(SM8550_DP_LINK_OFFSET + REG_DP_SDP_CFG2) >> 2];
+        assert((cfg & DP_CONFIG_CTRL_SEND_VSC) == 0U);
+        assert(((cfg & DP_CONFIG_CTRL_BPC_MASK) >> DP_CONFIG_CTRL_BPC_SHIFT) == DP_BIT_DEPTH_10BPC);
+        assert((misc & DP_MISC1_VSC_SDP_COLORIMETRY) != 0U);
+        assert(((misc >> DP_MISC0_TEST_BITS_DEPTH_SHIFT) & 0x7U) == DP_BIT_DEPTH_10BPC);
+        assert((sdp_cfg & (DP_SDP_CFG_GEN0_SDP_EN | DP_SDP_CFG_GEN1_SDP_EN)) ==
+               (DP_SDP_CFG_GEN0_SDP_EN | DP_SDP_CFG_GEN1_SDP_EN));
+        assert((sdp_cfg2 & (DP_SDP_CFG2_GEN0_SDPSIZE_VALID | DP_SDP_CFG2_GEN1_SDPSIZE_VALID)) ==
+               (DP_SDP_CFG2_GEN0_SDPSIZE_VALID | DP_SDP_CFG2_GEN1_SDPSIZE_VALID));
+        assert(env.dp[(SM8550_DP_LINK_OFFSET + REG_DP_GENERIC0_0) >> 2] == vsc[0]);
+        assert(env.dp[(SM8550_DP_LINK_OFFSET + REG_DP_GENERIC1_0) >> 2] == drm[0]);
+    }
+    /* Return to SDR 8bpc cleanly disables VSC + DRM InfoFrame SDPs */
+    memset(&st.color_cfg, 0, sizeof(st.color_cfg));
+    st.color_cfg.bpc = 8U;
+    assert(a740_dp_ctrl_on_stream(&io, &st, &qhd60) == 0);
+    {
+        uint32_t cfg = env.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_CONFIGURATION_CTRL) >> 2];
+        uint32_t misc = env.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_MISC1_MISC0) >> 2];
+        uint32_t sdp_cfg = env.dp[(SM8550_DP_LINK_OFFSET + REG_DP_SDP_CFG) >> 2];
+        uint32_t sdp_cfg2 = env.dp[(SM8550_DP_LINK_OFFSET + REG_DP_SDP_CFG2) >> 2];
+        assert((cfg & DP_CONFIG_CTRL_SEND_VSC) == 0U);
+        assert(((cfg & DP_CONFIG_CTRL_BPC_MASK) >> DP_CONFIG_CTRL_BPC_SHIFT) == DP_BIT_DEPTH_8BPC);
+        assert((misc & DP_MISC1_VSC_SDP_COLORIMETRY) == 0U);
+        assert(((misc >> DP_MISC0_TEST_BITS_DEPTH_SHIFT) & 0x7U) == DP_BIT_DEPTH_8BPC);
+        assert((sdp_cfg & (DP_SDP_CFG_GEN0_SDP_EN | DP_SDP_CFG_GEN1_SDP_EN)) == 0U);
+        assert((sdp_cfg2 & (DP_SDP_CFG2_GEN0_SDPSIZE_VALID | DP_SDP_CFG2_GEN1_SDPSIZE_VALID)) == 0U);
+    }
+
+    printf("[PASS] Test 10: HDR10 EDID (LHC9116), 10bpc bandwidth gating, VSC SDP & DRM InfoFrame SDP\n");
+}
+
 int main(void)
 {
     printf("=== SM8550 Adreno740-KMD 1:1 Linux DisplayPort Host Verification ===\n");
@@ -1369,6 +1535,7 @@ int main(void)
     test_dp_high_hz_edid_cap();
     test_hdmi_2lane_modes_and_fallback_phy();
     test_displayid_block2_dual_mode_edid();
-    printf("=== ALL 9 TEST SUITES PASSED (0 ERRORS) ===\n");
+    test_dp_hdr10_sdp_and_bandwidth();
+    printf("=== ALL 10 TEST SUITES PASSED (0 ERRORS) ===\n");
     return 0;
 }

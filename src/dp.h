@@ -170,6 +170,10 @@
 #define DP_CONFIG_CTRL_P_INTERLACED         0x00000004U
 #define DP_CONFIG_CTRL_NUM_LANES_SHIFT      4U
 #define DP_CONFIG_CTRL_ENHANCED_FRAMING     0x00000040U
+/* Bit 7 in DP_LINK_CONFIGURATION_CTRL must remain clear for BT.2020 RGB + VSC SDP
+ * on SM7675 DPTX (0x10050001): setting it produces vertical green/magenta stripes at
+ * 1080p120 and black/no-signal at 1440p60; VSC SDP is enabled via GEN0 + SDP_CFG/CFG2/CFG3
+ * and MISC1[6]. Retained solely to clear any stale boot/sink bit defensively. */
 #define DP_CONFIG_CTRL_SEND_VSC             0x00000080U
 #define DP_CONFIG_CTRL_BPC_SHIFT            8U
 #define DP_CONFIG_CTRL_BPC_MASK             (0x3U << 8)
@@ -183,6 +187,12 @@
 #define DP_MISC0_SYNCHRONOUS_CLK            0x00000001U
 #define DP_MISC0_COLORIMETRY_SHIFT          1U
 #define DP_MISC0_TEST_BITS_DEPTH_SHIFT      5U
+#define DP_MISC1_VSC_SDP_COLORIMETRY        (1U << 14) /* MISC1[6]: VSC SDP defines pixel enc/colorimetry */
+
+#define DP_BIT_DEPTH_6BPC                   0U
+#define DP_BIT_DEPTH_8BPC                   1U
+#define DP_BIT_DEPTH_10BPC                  2U
+#define DP_BIT_DEPTH_12BPC                  3U
 
 /*
  * SM8550 DP0 Audio / SDP / ACR Registers (relative to SM8550_PA_DP_LINK = 0x0AE90400)
@@ -215,12 +225,14 @@
 #define DP_SDP_CFG_AUDIO_COPYMGMT_EN    (1U << 5)
 #define DP_SDP_CFG_AUDIO_ISRC_EN        (1U << 6)
 #define DP_SDP_CFG_GEN0_SDP_EN          0x00020000U
+#define DP_SDP_CFG_GEN1_SDP_EN          0x00040000U
 #define DP_SDP_CFG_AUDIO_INFOFRAME_EN   (1U << 20)
 
 #define REG_DP_SDP_CFG2                 0x022CU
 #define DP_SDP_CFG2_IFRM_REGSRC         (1U << 0)
 #define DP_SDP_CFG2_STREAM_HB3_REGSRC   (1U << 1)
 #define DP_SDP_CFG2_GEN0_SDPSIZE_VALID  0x00010000U
+#define DP_SDP_CFG2_GEN1_SDPSIZE_VALID  0x00020000U
 
 #define REG_DP_AUDIO_TIMESTAMP_0        0x0230U
 #define REG_DP_AUDIO_TIMESTAMP_1        0x0234U
@@ -247,16 +259,48 @@
 #define REG_DP_GENERIC0_7               0x031CU
 #define REG_DP_GENERIC0_8               0x0320U
 #define REG_DP_GENERIC0_9               0x0324U
+#define REG_DP_GENERIC1_0               0x0328U
+#define REG_DP_GENERIC1_1               0x032CU
+#define REG_DP_GENERIC1_2               0x0330U
+#define REG_DP_GENERIC1_3               0x0334U
+#define REG_DP_GENERIC1_4               0x0338U
+#define REG_DP_GENERIC1_5               0x033CU
+#define REG_DP_GENERIC1_6               0x0340U
+#define REG_DP_GENERIC1_7               0x0344U
+#define REG_DP_GENERIC1_8               0x0348U
+#define REG_DP_GENERIC1_9               0x034CU
 
 /* DisplayPort Audio Clock Regeneration standard Naud (DP 1.4 Table 2-104) */
 #define DP_AUDIO_ACR_NAUD_DEFAULT       32768U
 
-/* DisplayPort Audio SDP Header Type IDs (DP 1.4 / CTA-861) */
+/* DisplayPort SDP Header Type IDs (DP 1.4 / CTA-861) */
 #define DP_SDP_TYPE_AUDIO_TIMESTAMP     0x01U
 #define DP_SDP_TYPE_AUDIO_STREAM        0x02U
 #define DP_SDP_TYPE_AUDIO_COPYMGMT      0x05U
 #define DP_SDP_TYPE_AUDIO_ISRC          0x06U
+#define DP_SDP_TYPE_VSC                 0x07U
 #define DP_SDP_TYPE_AUDIO_INFOFRAME     0x84U
+#define DP_SDP_TYPE_DRM_INFOFRAME       0x87U
+
+/* DP 1.4 Table 2-117 VSC SDP Pixel Encoding / Colorimetry Format constants */
+#define DP_VSC_SDP_REV_COLORIMETRY      0x05U
+#define DP_VSC_SDP_LEN_COLORIMETRY      0x13U
+#define DP_VSC_COLORIMETRY_SRGB         0x00U
+#define DP_VSC_COLORIMETRY_BT2020_RGB   0x06U
+#define DP_VSC_BPC_8                    0x01U
+#define DP_VSC_BPC_10                   0x02U
+
+/* CTA-861 HDR Static Metadata / InfoFrame constants */
+#define DP_CTA_TAG_VSDB                 0x03U
+#define DP_CTA_TAG_EXTENDED             0x07U
+#define DP_CTA_EXT_COLORIMETRY          0x05U
+#define DP_CTA_EXT_HDR_STATIC_META      0x06U
+#define DP_HDR_EOTF_SDR                 0x00U
+#define DP_HDR_EOTF_PQ_ST2084           0x02U
+#define DP_HDR_EOTF_HLG                 0x03U
+#define DP_HDR_EOTF_CAP_PQ              (1U << 2)
+#define DP_DRM_INFOFRAME_VERSION        0x01U
+#define DP_DRM_INFOFRAME_LENGTH         0x1AU
 
 /* CTA-861 EDID Audio Capability Constants */
 #define A740_DP_SAD_MAX                 8U
@@ -325,10 +369,14 @@
 #define DPCD_MAX_LINK_RATE          0x00001U
 #define DPCD_MAX_LANE_COUNT         0x00002U
 #define DPCD_MAX_DOWNSPREAD         0x00003U
+#define DPCD_DOWNSTREAM_PORT_PRESENT 0x00005U
 #define DPCD_EDP_CONFIG_CAP         0x0000DU
 #define DPCD_TRAINING_AUX_RD_INT    0x0000EU
 #define DPCD_EXT_CAP_PRESENT_BIT    0x80U
+#define DPCD_DOWNSTREAM_PORT_0      0x00080U
 #define DPCD_EXT_REV                0x02200U /* DP 1.3/1.4 Extended Receiver Capability Field */
+#define DPCD_DPRX_FEATURE_ENUM      0x02210U /* DP 1.3/1.4 DPRX_FEATURE_ENUMERATION_LIST */
+#define DPCD_VSC_SDP_EXT_COLORIMETRY_SUPPORTED (1U << 3)
 #define DPCD_LINK_BW_SET            0x00100U
 #define DPCD_LANE_COUNT_SET         0x00101U
 #define DPCD_TRAINING_PATTERN_SET   0x00102U
@@ -463,6 +511,41 @@ typedef struct _A740_DP_AUDIO_CAPS {
     A740_DP_AUDIO_SAD sads[A740_DP_SAD_MAX];
 } A740_DP_AUDIO_CAPS;
 
+typedef struct _A740_DP_HDR_CAPS {
+    uint8_t  has_cta_colorimetry;
+    uint8_t  bt2020_rgb;
+    uint8_t  bt2020_ycc;
+    uint8_t  has_hdr_static_meta;
+    uint8_t  eotf_mask;
+    uint8_t  static_meta_type1;
+    uint8_t  max_lum_raw;
+    uint8_t  max_fall_raw;
+    uint8_t  min_lum_raw;
+    uint8_t  supports_10bpc_rgb;
+    uint8_t  supports_hdr10;
+    uint32_t hdmi_max_tmds_mhz;
+} A740_DP_HDR_CAPS;
+
+typedef struct _A740_DP_HDR_METADATA {
+    uint8_t  valid;
+    uint8_t  eotf;               /* 0=SDR, 2=PQ ST 2084, 3=HLG */
+    uint16_t red[2];             /* 0.00002 chromaticity units */
+    uint16_t green[2];
+    uint16_t blue[2];
+    uint16_t white[2];
+    uint16_t max_mastering_lum;  /* cd/m^2 (nits) */
+    uint16_t min_mastering_lum;  /* 0.0001 cd/m^2 */
+    uint16_t max_cll;            /* cd/m^2 */
+    uint16_t max_fall;           /* cd/m^2 */
+} A740_DP_HDR_METADATA;
+
+typedef struct _A740_DP_COLOR_CONFIG {
+    uint8_t bpc;                 /* 8 or 10 (0 treated as 8) */
+    uint8_t bt2020_rgb;          /* 1 = signal BT.2020 RGB via VSC SDP */
+    uint8_t hdr10_active;        /* 1 = send DRM InfoFrame SDP (0x87) */
+    A740_DP_HDR_METADATA hdr_meta;
+} A740_DP_COLOR_CONFIG;
+
 typedef struct _A740_DP_STATE {
     uint8_t  hw_present;
     uint8_t  clocks_active;
@@ -474,6 +557,10 @@ typedef struct _A740_DP_STATE {
     uint8_t  link_trained;
     uint8_t  stream_active;
     uint8_t  dpcd_raw[16];
+    uint8_t  ds_port_present;
+    uint8_t  ds_port_caps[4];
+    uint8_t  dprx_feature_enum;
+    uint8_t  vsc_sdp_colorimetry_supported;
     A740_DP_ORIENTATION orientation;
     A740_DP_PIN_ASSIGN  pin_assign;
     A740_DP_LINK_CAPS   caps;
@@ -483,6 +570,8 @@ typedef struct _A740_DP_STATE {
     A740_DP_TIMING supported_modes[A740_DP_MAX_MODES];
     uint32_t supported_mode_count;
     A740_DP_AUDIO_CAPS audio_caps;
+    A740_DP_HDR_CAPS   hdr_caps;
+    A740_DP_COLOR_CONFIG color_cfg;
     uint8_t  active_link_rate;
     uint8_t  active_lanes;
     uint8_t  v_level;
@@ -512,12 +601,20 @@ int a740_dp_select_link_config(const A740_DP_LINK_CAPS *caps, const A740_DP_TIMI
 void a740_dp_compute_mvid_nvid(uint32_t pixel_clk_khz, uint8_t link_rate_code,
                                uint32_t *out_mvid, uint32_t *out_nvid);
 int a740_dp_parse_edid_preferred(const uint8_t *edid, size_t len, A740_DP_TIMING *out);
+int a740_dp_timing_fits_bpp(const A740_DP_TIMING *t, uint8_t link_rate_code, uint8_t lanes,
+                            uint8_t bpp, uint32_t hdmi_max_tmds_mhz);
 int a740_dp_timing_fits_hw(const A740_DP_TIMING *t, uint8_t link_rate_code, uint8_t lanes);
 uint32_t a740_dp_build_supported_modes(const uint8_t *edid, size_t len,
                                        uint8_t link_rate_code, uint8_t lanes,
                                        A740_DP_TIMING *out_modes, uint32_t max_modes);
 int a740_dp_check_cr_done(const uint8_t link_status[6], uint8_t lanes);
 int a740_dp_check_eq_done(const uint8_t link_status[6], uint8_t lanes);
+
+/* DisplayPort HDR10 / 10-bit Colorimetry (CTA-861 EDID, VSC SDP & DRM InfoFrame SDP) */
+int a740_dp_parse_edid_hdr(const uint8_t *edid, size_t len, A740_DP_HDR_CAPS *out);
+uint16_t a740_dp_edid_lum_raw_to_nits(uint8_t raw);
+int a740_dp_build_vsc_sdp(uint8_t bpc, uint8_t bt2020_rgb, uint32_t out_sdp[10]);
+int a740_dp_build_drm_infoframe_sdp(const A740_DP_HDR_METADATA *meta, uint32_t out_sdp[10]);
 
 /* DisplayPort Audio (CTA-861 EDID SAD, ACR M/N, SDP parity & Audio InfoFrame) */
 int a740_dp_parse_edid_audio(const uint8_t *edid, size_t len, A740_DP_AUDIO_CAPS *out);
@@ -537,9 +634,15 @@ VOID DpInitAndProbe(VOID);
 VOID DpStop(VOID);
 BOOLEAN DpIsConnected(VOID);
 BOOLEAN DpGetEdid(PUCHAR OutBuf, ULONG BufLen, PULONG OutLen);
+BOOLEAN DpGetHdrCaps(A740_DP_HDR_CAPS *OutCaps);
 BOOLEAN DpGetPreferredTiming(A740_DP_TIMING *OutTiming);
 ULONG DpGetSupportedTimings(A740_DP_TIMING *OutModes, ULONG MaxModes);
 const A740_DP_STATE *DpGetState(VOID);
+NTSTATUS DpSetColorConfig(uint8_t bpc, uint8_t bt2020_rgb, uint8_t hdr10_active,
+                          const A740_DP_HDR_METADATA *meta);
+NTSTATUS DpUpdateHdrMetadata(const A740_DP_HDR_METADATA *meta);
+VOID DpQueueHdrMetadataUpdate(const A740_DP_HDR_METADATA *meta);
+VOID DpQueueHdrSdpRefresh(VOID);
 NTSTATUS DpStartVideoStream(const A740_DP_TIMING *Timing);
 VOID DpStopVideoStream(VOID);
 NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
@@ -548,4 +651,5 @@ NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
 /* Hotplug & safe pre-clock-gate INTF_0 quiesce callbacks exposed by disp.c for dp.c */
 VOID DispNotifyDpHotplug(BOOLEAN Connected);
 VOID DispDpQuiescePipelineBeforeClockGate(VOID);
+BOOLEAN DispDpFlushPeriph(VOID);
 #endif

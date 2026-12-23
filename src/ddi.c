@@ -681,12 +681,16 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         }
         RtlZeroMemory(Q->pOutputData, Q->OutputDataSize);
         return STATUS_SUCCESS;
-    case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
-        if (Q->OutputDataSize < sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) {
+    case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION: {
+        DXGK_DISPLAY_DRIVERCAPS_EXTENSION *ext = (DXGK_DISPLAY_DRIVERCAPS_EXTENSION *)Q->pOutputData;
+        if (Q->OutputDataSize < sizeof(*ext)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
-        RtlZeroMemory(Q->pOutputData, Q->OutputDataSize);
+        RtlZeroMemory(ext, Q->OutputDataSize);
+        ext->HdrARGB10ScanoutSupport = 1u;
+        ext->Hdr10MetadataSupport = 1u;
         return STATUS_SUCCESS;
+    }
     case DXGKQAITYPE_NODEPERFDATA: {
         DXGK_NODE_PERFDATA *np = (DXGK_NODE_PERFDATA *)Q->pOutputData;
         if (Q->OutputDataSize < sizeof(*np)) {
@@ -2606,6 +2610,48 @@ static NTSTATUS APIENTRY TgCommitVidPn(const HANDLE hAdapter, const DXGKARG_COMM
     return DispCommitVidPn(&((A740_ADAPTER *)hAdapter)->Dxgk, A);
 }
 
+static NTSTATUS APIENTRY TgSetTimingsFromVidPn(const HANDLE hAdapter, DXGKARG_SETTIMINGSFROMVIDPN *A)
+{
+    return DispSetTimingsFromVidPn(&((A740_ADAPTER *)hAdapter)->Dxgk, A);
+}
+
+static NTSTATUS APIENTRY TgSetTargetGamma(const HANDLE hAdapter, const DXGKARG_SETTARGETGAMMA *A)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(A);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY TgSetTargetContentType(const HANDLE hAdapter, const DXGKARG_SETTARGETCONTENTTYPE *A)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(A);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY TgSetTargetAnalogCopyProtection(const HANDLE hAdapter,
+                                                         const DXGKARG_SETTARGETANALOGCOPYPROTECTION *A)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(A);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY TgSetTargetAdjustedColorimetry(const HANDLE hAdapter,
+                                                        D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+                                                        DXGK_COLORIMETRY AdjustedColorimetry)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    return DispSetTargetAdjustedColorimetry(TargetId, AdjustedColorimetry);
+}
+
+static NTSTATUS APIENTRY TgSetTargetAdjustedColorimetry2(const HANDLE hAdapter,
+                                                         PDXGKARG_SETTARGETADJUSTEDCOLORIMETRY2 A)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    return DispSetTargetAdjustedColorimetry2(A);
+}
+
 static NTSTATUS APIENTRY TgSetVidPnSourceAddress(const HANDLE hAdapter,
                                                  const DXGKARG_SETVIDPNSOURCEADDRESS *A)
 {
@@ -2672,26 +2718,20 @@ static NTSTATUS APIENTRY TgControlModeBehavior(const HANDLE hAdapter, DXGKARG_CO
 static NTSTATUS APIENTRY TgUpdateMonitorLinkInfo(const HANDLE hAdapter, DXGKARG_UPDATEMONITORLINKINFO *A)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    if (A != NULL) {
-        RtlZeroMemory(&A->MonitorLinkInfo, sizeof(A->MonitorLinkInfo));
-    }
+    DispUpdateMonitorLinkInfo(A);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY TgDisplayDetectControl(const HANDLE hAdapter, const DXGKARG_DISPLAYDETECTCONTROL *A)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_SUCCESS;
+    return DispDisplayDetectControl(A);
 }
 
 static NTSTATUS APIENTRY TgQueryConnectionChange(const HANDLE hAdapter, DXGKARG_QUERYCONNECTIONCHANGE *A)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    if (A != NULL) {
-        RtlZeroMemory(A, sizeof(*A));
-    }
-    return STATUS_SUCCESS;
+    return DispQueryConnectionChange(A);
 }
 
 static NTSTATUS APIENTRY TgQueryVidPnHWCapability(const HANDLE hAdapter, DXGKARG_QUERYVIDPNHWCAPABILITY *A)
@@ -2768,6 +2808,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     d.DxgkDdiSetVidPnSourceAddress = TgSetVidPnSourceAddress;
     d.DxgkDdiSetVidPnSourceVisibility = TgSetVidPnSourceVisibility;
     d.DxgkDdiCommitVidPn = TgCommitVidPn;
+    d.DxgkDdiSetTimingsFromVidPn = TgSetTimingsFromVidPn;
+    d.DxgkDdiSetTargetGamma = TgSetTargetGamma;
+    d.DxgkDdiSetTargetContentType = TgSetTargetContentType;
+    d.DxgkDdiSetTargetAnalogCopyProtection = TgSetTargetAnalogCopyProtection;
+    d.DxgkDdiSetTargetAdjustedColorimetry = TgSetTargetAdjustedColorimetry;
+    d.DxgkDdiSetTargetAdjustedColorimetry2 = TgSetTargetAdjustedColorimetry2;
     d.DxgkDdiUpdateActiveVidPnPresentPath = TgUpdateActiveVidPnPresentPath;
     d.DxgkDdiRecommendMonitorModes = TgRecommendMonitorModes;
     d.DxgkDdiRecommendVidPnTopology = TgRecommendVidPnTopology;

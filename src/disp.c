@@ -187,6 +187,15 @@ static volatile ULONG            g_UbwcFlipCount = 0;
 static A740_RECOVERY_DRAIN       g_DispRecoveryDrain;
 static KSPIN_LOCK                g_RecoveryDrainLock;
 static BOOLEAN                   g_RecoveryDrainLockInit = FALSE;
+#define A740_CONN_QUEUE_CAP 16u
+static KSPIN_LOCK                g_ConnLock;
+static DXGK_CONNECTION_CHANGE    g_ConnQueue[A740_CONN_QUEUE_CAP];
+static UINT                      g_ConnHead = 0u;
+static UINT                      g_ConnTail = 0u;
+static UINT                      g_ConnCount = 0u;
+static ULONGLONG                 g_NextConnChangeId = 1ULL;
+static ULONGLONG                 g_TargetConnChangeId[2] = { 1ULL, 1ULL };
+static LONG                      g_DpLastIndicatedConn = -1;
 static volatile UCHAR          *g_AppsSmmuVa = NULL;
 static ULONG                    g_MdssSmmuCbOff = 0u;
 static ULONG                    g_MdssSmmuSlotCnt = 0u;
@@ -510,7 +519,17 @@ static volatile LONG            g_DpActiveScanOwnerAsid = 0;
 static volatile LONG            g_DpPendingScanOwnerAsid = 0;
 static ULONG                    g_DpScanCount = 0;
 static volatile LONG            g_DpDirectFlipBusy = 0;
+static volatile LONG            g_DpHdrRefreshVblanks = 0;
+static volatile LONG            g_DpHdrRefreshReady = 0;
 static A740_DP_TIMING           g_DpCommitTiming;
+static uint8_t                  g_DpActiveBpc = 8u;
+static uint8_t                  g_DpActiveBt2020 = 0u;
+static uint8_t                  g_DpActiveHdr10 = 0u;
+static BOOLEAN                  g_DpHasAdjColorimetry = FALSE;
+static DXGK_COLORIMETRY         g_DpAdjColorimetry;
+static UINT                     g_DpSdrWhiteLevel = 80u;
+static A740_DP_HDR_METADATA     g_DpLastMpoHdrMeta;
+static BOOLEAN                  g_DpHasMpoHdrMeta = FALSE;
 static PMDL                     g_DpStagingMdl = NULL;
 static PVOID                    g_DpStagingVa = NULL;
 static ULONGLONG                g_DpStagingPa = 0ULL;
@@ -3251,6 +3270,20 @@ static BOOLEAN DpVsyncNotifyRoutine(PVOID Ctx)
         return FALSE;
     }
 
+    if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0) {
+        LONG rem = InterlockedCompareExchange(&g_DpHdrRefreshVblanks, 0, 0);
+        while (rem > 0) {
+            LONG prev = InterlockedCompareExchange(&g_DpHdrRefreshVblanks, rem - 1, rem);
+            if (prev == rem) {
+                if (rem == 1) {
+                    InterlockedExchange(&g_DpHdrRefreshReady, 1);
+                }
+                break;
+            }
+            rem = prev;
+        }
+    }
+
     /* Promote Committed -> Hardware-Latched ONLY after DPU9 INTF_0 VBlank latches
      * CTL2_FLUSH (or INTF_0 frame counter advances), matching Target 0 VsyncNotifyRoutine. */
     dpFlushSeq = InterlockedCompareExchange(&g_DpMpoFlushPendingSeq, 0, 0);
@@ -3407,6 +3440,9 @@ static VOID DpVsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
     if (g_DispDxgk.DxgkCbSynchronizeExecution != NULL) {
         (void)g_DispDxgk.DxgkCbSynchronizeExecution(
             g_DispDxgk.DeviceHandle, DpVsyncNotifyRoutine, NULL, 0, &ret);
+    }
+    if (InterlockedExchange(&g_DpHdrRefreshReady, 0) != 0) {
+        DpQueueHdrSdpRefresh();
     }
     MsmNotifyScanout();
     if (g_MpoScanReleaseEvtInit &&
@@ -3637,6 +3673,15 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     g_Top0UdrPending = 0;
     KeInitializeSpinLock(&g_DirectFlipLock);
     KeInitializeSpinLock(&g_RecoveryDrainLock);
+    KeInitializeSpinLock(&g_ConnLock);
+    RtlZeroMemory(g_ConnQueue, sizeof(g_ConnQueue));
+    g_ConnHead = 0u;
+    g_ConnTail = 0u;
+    g_ConnCount = 0u;
+    g_NextConnChangeId = 1ULL;
+    g_TargetConnChangeId[0] = 1ULL;
+    g_TargetConnChangeId[1] = 1ULL;
+    g_DpLastIndicatedConn = -1;
     g_RecoveryDrainLockInit = TRUE;
     RtlZeroMemory(&g_MdssUbwcState, sizeof(g_MdssUbwcState));
     RtlZeroMemory(&g_UbwcErrState, sizeof(g_UbwcErrState));
@@ -6978,6 +7023,8 @@ static VOID DispDpPipelineDisable(VOID)
             KeStallExecutionProcessor(1u);
         }
         g_DpLastDirectPa = 0ULL;
+        InterlockedExchange(&g_DpHdrRefreshVblanks, 0);
+        InterlockedExchange(&g_DpHdrRefreshReady, 0);
         InterlockedExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL);
         InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
         InterlockedExchange(&g_DpDirectFlipBusy, 0);
@@ -6996,6 +7043,24 @@ static VOID DispDpPipelineDisable(VOID)
                  (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
                      ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) : 0u);
     }
+}
+
+BOOLEAN DispDpFlushPeriph(VOID)
+{
+    BOOLEAN flushed = FALSE;
+    if (!g_DispStarted || !g_ScanLockInit || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+    if (g_DispStarted && InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+        g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa)) {
+        A740_DP_HW_IO io;
+        DispDpMakeMdpIo(&io);
+        a740_dpu9_dp_flush_periph(&io);
+        flushed = TRUE;
+    }
+    KeReleaseMutex(&g_ScanLock, FALSE);
+    return flushed;
 }
 
 /* Safe pre-clock-gate quiesce: stops DPU9 INTF_0 and waits >1 frame (25 ms) BEFORE
@@ -7542,10 +7607,111 @@ static ULONG DispDpScanoutLocked(BOOLEAN *Unpublished)
     return 0u;
 }
 
+static ULONGLONG DispQueueDpConnectionChange(BOOLEAN Connected)
+{
+    KIRQL oldIrql;
+    ULONGLONG id;
+    DXGK_CONNECTION_CHANGE ev;
+
+    RtlZeroMemory(&ev, sizeof(ev));
+    KeAcquireSpinLock(&g_ConnLock, &oldIrql);
+    id = ++g_NextConnChangeId;
+    if (id == 0ULL) {
+        id = ++g_NextConnChangeId;
+    }
+    g_TargetConnChangeId[1] = id;
+    ev.ConnectionChangeId = id;
+    ev.TargetId = 1u;
+    ev.ConnectionStatus = Connected ? 10u /* MonitorStatusConnected */
+                                    : 8u  /* MonitorStatusDisconnected */;
+    if (Connected) {
+        ev.MonitorConnect.LinkTargetType = D3DKMDT_VOT_DISPLAYPORT_EXTERNAL;
+    }
+    if (g_ConnCount == A740_CONN_QUEUE_CAP) {
+        g_ConnHead = (g_ConnHead + 1u) % A740_CONN_QUEUE_CAP;
+        g_ConnCount--;
+    }
+    g_ConnQueue[g_ConnTail] = ev;
+    g_ConnTail = (g_ConnTail + 1u) % A740_CONN_QUEUE_CAP;
+    g_ConnCount++;
+    g_DpLastIndicatedConn = Connected ? 1 : 0;
+    KeReleaseSpinLock(&g_ConnLock, oldIrql);
+    return id;
+}
+
+static VOID DispIndicateDpConnector(BOOLEAN Connected)
+{
+    if (g_DispDxgk.DxgkCbIndicateConnectorChange != NULL && g_DispDxgk.DeviceHandle != NULL) {
+        ULONGLONG id = DispQueueDpConnectionChange(Connected);
+        NTSTATUS st = g_DispDxgk.DxgkCbIndicateConnectorChange(g_DispDxgk.DeviceHandle);
+        LogPrint("disp: DxgkCbIndicateConnectorChange(target=1, connected=%u, cc=%llu) -> 0x%08x\n",
+                 Connected ? 1u : 0u, id, st);
+    } else if (g_DispDxgk.DxgkCbIndicateChildStatus != NULL && g_DispDxgk.DeviceHandle != NULL) {
+        DXGK_CHILD_STATUS cs;
+        RtlZeroMemory(&cs, sizeof(cs));
+        cs.Type = StatusConnection;
+        cs.ChildUid = 1u;
+        cs.HotPlug.Connected = Connected;
+        NTSTATUS st = g_DispDxgk.DxgkCbIndicateChildStatus(g_DispDxgk.DeviceHandle, &cs);
+        LogPrint("disp: DxgkCbIndicateChildStatus(target=1, connected=%u) -> 0x%08x\n",
+                 Connected ? 1u : 0u, st);
+    }
+}
+
+NTSTATUS DispDisplayDetectControl(const DXGKARG_DISPLAYDETECTCONTROL *A)
+{
+    if (A == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    LogPrint("disp: DisplayDetectControl tgt=%u type=%u\n", (ULONG)A->TargetId, (ULONG)A->Type);
+    if (g_DispStarted &&
+        (A->Type == 2u /* DXGK_DDCT_POLLALL */ ||
+         (A->Type == 1u /* DXGK_DDCT_POLLONE */ && A->TargetId == 1u))) {
+        BOOLEAN dpConn = DpIsConnected();
+        KIRQL oldIrql;
+        LONG last;
+        KeAcquireSpinLock(&g_ConnLock, &oldIrql);
+        last = g_DpLastIndicatedConn;
+        KeReleaseSpinLock(&g_ConnLock, oldIrql);
+        if (dpConn && last <= 0) {
+            DispIndicateDpConnector(TRUE);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS DispQueryConnectionChange(DXGKARG_QUERYCONNECTIONCHANGE *A)
+{
+    KIRQL oldIrql;
+    BOOLEAN have = FALSE;
+    DXGK_CONNECTION_CHANGE ev;
+
+    if (A == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&ev, sizeof(ev));
+    if (g_DispStarted) {
+        KeAcquireSpinLock(&g_ConnLock, &oldIrql);
+        if (g_ConnCount > 0u) {
+            ev = g_ConnQueue[g_ConnHead];
+            g_ConnHead = (g_ConnHead + 1u) % A740_CONN_QUEUE_CAP;
+            g_ConnCount--;
+            have = TRUE;
+        }
+        KeReleaseSpinLock(&g_ConnLock, oldIrql);
+    }
+    RtlZeroMemory(A, sizeof(*A));
+    if (have) {
+        A->ConnectionChange = ev;
+        LogPrint("disp: QueryConnectionChange -> cc=%llu tgt=%u cs=%u ltt=0x%x\n",
+                 ev.ConnectionChangeId, (ULONG)ev.TargetId,
+                 (ULONG)ev.ConnectionStatus, (ULONG)ev.MonitorConnect.LinkTargetType);
+    }
+    return STATUS_SUCCESS;
+}
+
 VOID DispNotifyDpHotplug(BOOLEAN Connected)
 {
-    DXGK_CHILD_STATUS cs;
-
     if (!g_DispStarted) {
         return;
     }
@@ -7559,15 +7725,7 @@ VOID DispNotifyDpHotplug(BOOLEAN Connected)
         KeReleaseMutex(&g_ScanLock, FALSE);
         DispPublishPanelState(FALSE);
     }
-    if (g_DispDxgk.DxgkCbIndicateChildStatus != NULL && g_DispDxgk.DeviceHandle != NULL) {
-        RtlZeroMemory(&cs, sizeof(cs));
-        cs.Type = StatusConnection;
-        cs.ChildUid = 1u;
-        cs.HotPlug.Connected = Connected;
-        NTSTATUS st = g_DispDxgk.DxgkCbIndicateChildStatus(g_DispDxgk.DeviceHandle, &cs);
-        LogPrint("disp: DxgkCbIndicateChildStatus(target=1, connected=%u) -> 0x%08x\n",
-                 Connected ? 1u : 0u, st);
-    }
+    DispIndicateDpConnector(Connected);
     /* If HPD bounced 0->1 while Target 1 was already committed in the active VidPN,
      * Windows may not re-issue CommitVidPn — re-enable DPU9 INTF_0 + DP video immediately! */
     if (Connected && KeGetCurrentIrql() == PASSIVE_LEVEL &&
@@ -7582,6 +7740,9 @@ VOID DispNotifyDpHotplug(BOOLEAN Connected)
             (void)DpGetPreferredTiming(&t);
         }
         if (t.h_active > 0u && t.v_active > 0u && DispDpPipelineEnable(&t)) {
+            if (g_DpActiveHdr10 || g_DpActiveBt2020) {
+                InterlockedExchange(&g_DpHdrRefreshVblanks, 10);
+            }
             InterlockedExchange(&g_DpVisible, 1);
             InterlockedExchange(&g_DpScanPending, 1);
             DispKickScanout();
@@ -8506,7 +8667,134 @@ static BOOLEAN DispHwSetRefreshHz(UINT Hz)
     return ok;
 }
 
-NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
+static VOID DispBuildDefaultDpHdrMetadata(A740_DP_HDR_METADATA *Out)
+{
+    A740_DP_HDR_CAPS hdr;
+    RtlZeroMemory(Out, sizeof(*Out));
+    Out->valid = 1u;
+    Out->eotf = DP_HDR_EOTF_PQ_ST2084;
+    /* BT.2020 nominal primaries in 0.00002 units: G(0.170,0.797) B(0.131,0.046) R(0.708,0.292) W(0.3127,0.3290) */
+    Out->green[0] = 8500u;  Out->green[1] = 39850u;
+    Out->blue[0]  = 6550u;  Out->blue[1]  = 2300u;
+    Out->red[0]   = 35400u; Out->red[1]   = 14600u;
+    Out->white[0] = 15635u; Out->white[1] = 16450u;
+    Out->max_mastering_lum = 1000u;
+    Out->min_mastering_lum = 50u; /* 0.005 nits */
+    Out->max_cll = 1000u;
+    Out->max_fall = 400u;
+
+    if (g_DpHasAdjColorimetry) {
+        /* DXGK_COLORIMETRY primaries are 10-bit (1/1024); CTA-861 DRM InfoFrame is 1/50000. */
+        if (g_DpAdjColorimetry.RedPoint.cx > 0 && g_DpAdjColorimetry.RedPoint.cx < 1024 &&
+            g_DpAdjColorimetry.RedPoint.cy > 0 && g_DpAdjColorimetry.RedPoint.cy < 1024) {
+            Out->red[0] = (uint16_t)(((ULONG)g_DpAdjColorimetry.RedPoint.cx * 50000u + 512u) >> 10);
+            Out->red[1] = (uint16_t)(((ULONG)g_DpAdjColorimetry.RedPoint.cy * 50000u + 512u) >> 10);
+        }
+        if (g_DpAdjColorimetry.GreenPoint.cx > 0 && g_DpAdjColorimetry.GreenPoint.cx < 1024 &&
+            g_DpAdjColorimetry.GreenPoint.cy > 0 && g_DpAdjColorimetry.GreenPoint.cy < 1024) {
+            Out->green[0] = (uint16_t)(((ULONG)g_DpAdjColorimetry.GreenPoint.cx * 50000u + 512u) >> 10);
+            Out->green[1] = (uint16_t)(((ULONG)g_DpAdjColorimetry.GreenPoint.cy * 50000u + 512u) >> 10);
+        }
+        if (g_DpAdjColorimetry.BluePoint.cx > 0 && g_DpAdjColorimetry.BluePoint.cx < 1024 &&
+            g_DpAdjColorimetry.BluePoint.cy > 0 && g_DpAdjColorimetry.BluePoint.cy < 1024) {
+            Out->blue[0] = (uint16_t)(((ULONG)g_DpAdjColorimetry.BluePoint.cx * 50000u + 512u) >> 10);
+            Out->blue[1] = (uint16_t)(((ULONG)g_DpAdjColorimetry.BluePoint.cy * 50000u + 512u) >> 10);
+        }
+        if (g_DpAdjColorimetry.WhitePoint.cx > 0 && g_DpAdjColorimetry.WhitePoint.cx < 1024 &&
+            g_DpAdjColorimetry.WhitePoint.cy > 0 && g_DpAdjColorimetry.WhitePoint.cy < 1024) {
+            Out->white[0] = (uint16_t)(((ULONG)g_DpAdjColorimetry.WhitePoint.cx * 50000u + 512u) >> 10);
+            Out->white[1] = (uint16_t)(((ULONG)g_DpAdjColorimetry.WhitePoint.cy * 50000u + 512u) >> 10);
+        }
+        if (g_DpAdjColorimetry.MaxLuminance > 0u) {
+            ULONG maxNits = g_DpAdjColorimetry.MaxLuminance / 10000u;
+            Out->max_mastering_lum = (uint16_t)((maxNits > 10000u) ? 10000u : maxNits);
+            Out->max_cll = Out->max_mastering_lum;
+            Out->min_mastering_lum = (uint16_t)((g_DpAdjColorimetry.MinLuminance > 65535u)
+                                                ? 65535u : g_DpAdjColorimetry.MinLuminance);
+        }
+        if (g_DpAdjColorimetry.MaxFullFrameLuminance > 0u) {
+            ULONG fallNits = g_DpAdjColorimetry.MaxFullFrameLuminance / 10000u;
+            Out->max_fall = (uint16_t)((fallNits > 10000u) ? 10000u : fallNits);
+        }
+    } else if (DpGetHdrCaps(&hdr) && hdr.has_hdr_static_meta) {
+        uint16_t maxNits = a740_dp_edid_lum_raw_to_nits(hdr.max_lum_raw);
+        uint16_t fallNits = a740_dp_edid_lum_raw_to_nits(hdr.max_fall_raw);
+        if (maxNits > 0u) {
+            Out->max_mastering_lum = maxNits;
+            Out->max_cll = maxNits;
+        }
+        if (fallNits > 0u) {
+            Out->max_fall = fallNits;
+        }
+    }
+}
+
+VOID DispUpdateMonitorLinkInfo(DXGKARG_UPDATEMONITORLINKINFO *A)
+{
+    A740_DP_HDR_CAPS hdr;
+    if (A == NULL) {
+        return;
+    }
+    RtlZeroMemory(&A->MonitorLinkInfo, sizeof(A->MonitorLinkInfo));
+    if (A->VideoPresentTargetId == 1u && DpIsConnected() && DpGetHdrCaps(&hdr) && hdr.supports_hdr10) {
+        A->MonitorLinkInfo.Capabilities.WideColorSpace = 1u;
+        A->MonitorLinkInfo.Capabilities.HighColorSpace = 1u;
+        A->MonitorLinkInfo.Capabilities.DynamicColorSpace = 1u;
+        A->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = 1u;
+        LogPrint("disp: UpdateMonitorLinkInfo tgt=1 HDR10 capable (caps=0x%x maxTmds=%uMHz)\n",
+                 A->MonitorLinkInfo.Capabilities.Value, hdr.hdmi_max_tmds_mhz);
+    }
+}
+
+static NTSTATUS DispStoreTargetColorimetry(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+                                           const DXGK_COLORIMETRY *Colorimetry,
+                                           UINT SdrWhiteLevel)
+{
+    if (Colorimetry == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (TargetId == 1u) {
+        g_DpAdjColorimetry = *Colorimetry;
+        g_DpHasAdjColorimetry = TRUE;
+        if (SdrWhiteLevel > 0u) {
+            g_DpSdrWhiteLevel = SdrWhiteLevel;
+        }
+        LogPrint("disp: SetTargetAdjustedColorimetry tgt=1 maxLum=%u fall=%u minLum=%u sdrWhite=%u bpcMask=0x%x flags=0x%x\n",
+                 Colorimetry->MaxLuminance, Colorimetry->MaxFullFrameLuminance,
+                 Colorimetry->MinLuminance, g_DpSdrWhiteLevel,
+                 Colorimetry->FormatBitDepths.Rgb, Colorimetry->StandardColorimetryFlags.Value);
+        if (g_DpActiveHdr10 && !g_DpHasMpoHdrMeta && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            A740_DP_HDR_METADATA meta;
+            DispBuildDefaultDpHdrMetadata(&meta);
+            (void)DpUpdateHdrMetadata(&meta);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS DispSetTargetAdjustedColorimetry(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+                                          DXGK_COLORIMETRY AdjustedColorimetry)
+{
+    return DispStoreTargetColorimetry(TargetId, &AdjustedColorimetry, 80u);
+}
+
+NTSTATUS DispSetTargetAdjustedColorimetry2(const DXGKARG_SETTARGETADJUSTEDCOLORIMETRY2 *A)
+{
+    if (A == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return DispStoreTargetColorimetry(A->TargetId, &A->AdjustedColorimetry, A->SdrWhiteLevel);
+}
+
+static NTSTATUS DispCommitVidPnEx(PDXGKRNL_INTERFACE Dxgk, D3DKMDT_HVIDPN VidPn,
+                                  D3DDDI_VIDEO_PRESENT_SOURCE_ID AffectedSrcId,
+                                  HANDLE PrimaryAlloc,
+                                  BOOLEAN PathPowerTransition,
+                                  BOOLEAN PathPoweredOff,
+                                  BOOLEAN HasTgt0ActiveOverride, BOOLEAN Tgt0ActiveOverride,
+                                  BOOLEAN HasTgt1ActiveOverride, BOOLEAN Tgt1ActiveOverride,
+                                  BOOLEAN HasTgt1ColorOverride,
+                                  uint8_t WantBpc, uint8_t WantBt2020, uint8_t WantHdr10)
 {
     BOOLEAN hasTgt0 = FALSE, hasTgt1 = FALSE;
     LONG tgt0Src = -1, tgt1Src = -1;
@@ -8517,15 +8805,18 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
     A740_DP_TIMING dpTiming;
     RtlZeroMemory(&dpTiming, sizeof(dpTiming));
 
-    if (A == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    DispInspectVidPnTopology(Dxgk, A->hFunctionalVidPn,
+    DispInspectVidPnTopology(Dxgk, VidPn,
                              &hasTgt0, &tgt0Src, &hz, &tgt0Rot,
                              &hasTgt1, &tgt1Src, &dpTiming,
                              srcW, srcH);
+    if (HasTgt0ActiveOverride && !Tgt0ActiveOverride) {
+        hasTgt0 = FALSE;
+    }
+    if (HasTgt1ActiveOverride && !Tgt1ActiveOverride) {
+        hasTgt1 = FALSE;
+    }
     InterlockedIncrement(&g_CursorModeset);
-    InterlockedExchange(&g_Tgt0PathOff, (!hasTgt0 || A->Flags.PathPoweredOff) ? 1 : 0);
+    InterlockedExchange(&g_Tgt0PathOff, (!hasTgt0 || PathPoweredOff) ? 1 : 0);
     if (g_Tgt0PathOff) DispEndRotationHold("release-path-off");
     if (hasTgt0 && a740_rot_is_pinned(tgt0Rot)) {
         LONG prevRot = DispChangeRotation(tgt0Rot);
@@ -8554,11 +8845,13 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
         InterlockedExchange(&g_SrcHeight[1], (LONG)srcH[1]);
     }
 
-    LogPrint("disp: CommitVidPn src=%u prim=%p pwr=(%u,%u) tgt0=%u(src=%ld hz=%u rot=%u) tgt1=%u(src=%ld %ux%u@%u) src0=%ux%u src1=%ux%u\n",
-             A->AffectedVidPnSourceId, A->hPrimaryAllocation,
-             A->Flags.PathPowerTransition, A->Flags.PathPoweredOff,
+    LogPrint("disp: CommitVidPn src=%u prim=%p pwr=(%u,%u) tgt0=%u(src=%ld hz=%u rot=%u) tgt1=%u(src=%ld %ux%u@%u bpc=%u hdr=%u) src0=%ux%u src1=%ux%u\n",
+             AffectedSrcId, PrimaryAlloc,
+             PathPowerTransition ? 1u : 0u, PathPoweredOff ? 1u : 0u,
              hasTgt0 ? 1u : 0u, tgt0Src, hz, tgt0Rot,
              hasTgt1 ? 1u : 0u, tgt1Src, dpTiming.h_active, dpTiming.v_active, dpTiming.refresh_hz,
+             HasTgt1ColorOverride ? WantBpc : g_DpActiveBpc,
+             HasTgt1ColorOverride ? WantHdr10 : g_DpActiveHdr10,
              srcW[0], srcH[0], srcW[1], srcH[1]);
 
     if (hasTgt0 && (hz == 60u || hz == 120u || hz == 144u)) {
@@ -8631,10 +8924,10 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
     }
     /* Route committed primary allocation independently to Target 0 and/or Target 1 */
     {
-        BOOLEAN matchTgt0 = (hasTgt0 && ((LONG)A->AffectedVidPnSourceId == tgt0Src ||
-                             (A->AffectedVidPnSourceId == D3DDDI_ID_ALL && A->hPrimaryAllocation != NULL)));
-        BOOLEAN matchTgt1 = (hasTgt1 && ((LONG)A->AffectedVidPnSourceId == tgt1Src ||
-                             (A->AffectedVidPnSourceId == D3DDDI_ID_ALL && A->hPrimaryAllocation != NULL)));
+        BOOLEAN matchTgt0 = (hasTgt0 && ((LONG)AffectedSrcId == tgt0Src ||
+                             (AffectedSrcId == D3DDDI_ID_ALL && PrimaryAlloc != NULL)));
+        BOOLEAN matchTgt1 = (hasTgt1 && ((LONG)AffectedSrcId == tgt1Src ||
+                             (AffectedSrcId == D3DDDI_ID_ALL && PrimaryAlloc != NULL)));
         BOOLEAN kick = FALSE;
         if (matchTgt0 || matchTgt1) {
             KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
@@ -8651,10 +8944,10 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                     g_FlipAlloc = NULL;
                     g_ShadowDirty = TRUE;
                 } else {
-                    DispNoteTarget((A740_ALLOCATION *)A->hPrimaryAllocation);
-                    g_FlipAlloc = (A740_ALLOCATION *)A->hPrimaryAllocation;
+                    DispNoteTarget((A740_ALLOCATION *)PrimaryAlloc);
+                    g_FlipAlloc = (A740_ALLOCATION *)PrimaryAlloc;
                     g_ShadowDirty = TRUE;
-                    if (A->hPrimaryAllocation != NULL) {
+                    if (PrimaryAlloc != NULL) {
                         if (g_RotationUntil) InterlockedExchange(&g_RotationInput, ROTATION_MODE_CHANGE);
                         kick = TRUE;
                     }
@@ -8673,9 +8966,9 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                 InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
                 g_DpCommittedAddr.QuadPart = 0;
                 g_DpLatchedAddr.QuadPart = 0;
-                DispNoteTarget((A740_ALLOCATION *)A->hPrimaryAllocation);
-                g_DpFlipAlloc = (A740_ALLOCATION *)A->hPrimaryAllocation;
-                if (A->hPrimaryAllocation != NULL) {
+                DispNoteTarget((A740_ALLOCATION *)PrimaryAlloc);
+                g_DpFlipAlloc = (A740_ALLOCATION *)PrimaryAlloc;
+                if (PrimaryAlloc != NULL) {
                     InterlockedExchange(&g_DpVisible, 1);
                     InterlockedExchange(&g_DpScanPending, 1);
                     kick = TRUE;
@@ -8690,7 +8983,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
 
     /* Target 0 (Internal Dual-DSI Panel): blank framebuffer & power off KTZ8866 backlight when
      * removed from active topology (e.g. "Second screen only") or powered off; restore when back! */
-    if (!hasTgt0 || A->Flags.PathPoweredOff) {
+    if (!hasTgt0 || PathPoweredOff) {
         DispInvalidateQseed();
         if (prevTgt0Src >= 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) != 0) {
             (void)DispSetPanelBlank(1);
@@ -8707,7 +9000,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                     KeReleaseMutex(&g_ScanLock, FALSE);
                 }
                 LogPrint("disp: CommitVidPn Target 0 OFF (hasTgt0=%u pwrOff=%u) -> FB blanked & target=0\n",
-                         hasTgt0 ? 1u : 0u, A->Flags.PathPoweredOff);
+                         hasTgt0 ? 1u : 0u, PathPoweredOff ? 1u : 0u);
             }
         }
         /* Second-screen-only active-stylus guard: NT36532E in-cell TDDI disables active-pen LHB
@@ -8715,7 +9008,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
          * drop Target 0 timing to 120 Hz (B2=91, B3=40) so Pen Tablet mode always works even if
          * the internal panel was at 144 Hz or 60 Hz; returning to the internal display restores
          * the user's chosen refresh rate cleanly in CommitVidPn (g_HwPanelHz != hz). */
-        if (!hasTgt0 && hasTgt1 && !A->Flags.PathPoweredOff &&
+        if (!hasTgt0 && hasTgt1 && !PathPoweredOff &&
             KeGetCurrentIrql() == PASSIVE_LEVEL && g_HwPanelHz != 120u) {
             if (DispHwSetRefreshHz(120u)) {
                 g_HwPanelHz = 120u;
@@ -8723,7 +9016,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                 LogPrint("disp: Second-screen-only -> lowered internal NT36532E TDDI to 120Hz for active pen\n");
             }
         }
-    } else if (A->Flags.PathPowerTransition &&
+    } else if (PathPowerTransition &&
                InterlockedCompareExchange(&g_Tgt0Visible, 0, 0) == 0) {
         /* Power-on CommitVidPn while Windows still holds SetVidPnSourceVisibility(vis=0):
          * stay blanked with backlight off until SetVidPnSourceVisibility(vis=1) arrives so
@@ -8743,22 +9036,70 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
     }
 
     /* Target 1 (External DisplayPort): start/reconfigure or tear down DPU9 INTF_0 + DP video */
-    if (hasTgt1 && !A->Flags.PathPoweredOff) {
+    if (hasTgt1 && !PathPoweredOff) {
         if (DpIsConnected()) {
+            uint8_t effBpc = HasTgt1ColorOverride ? WantBpc : g_DpActiveBpc;
+            uint8_t effBt2020 = HasTgt1ColorOverride ? WantBt2020 : g_DpActiveBt2020;
+            uint8_t effHdr10 = HasTgt1ColorOverride ? WantHdr10 : g_DpActiveHdr10;
+            BOOLEAN colorChanged = HasTgt1ColorOverride &&
+                                   (effBpc != g_DpActiveBpc ||
+                                    effBt2020 != g_DpActiveBt2020 ||
+                                    effHdr10 != g_DpActiveHdr10);
             BOOLEAN needEnable = (InterlockedCompareExchange(&g_DpActive, 0, 0) == 0) ||
                                  (g_DpCommitTiming.h_active != dpTiming.h_active) ||
                                  (g_DpCommitTiming.v_active != dpTiming.v_active) ||
-                                 (g_DpCommitTiming.pixel_clk_khz != dpTiming.pixel_clk_khz);
+                                 (g_DpCommitTiming.pixel_clk_khz != dpTiming.pixel_clk_khz) ||
+                                 colorChanged;
             if (needEnable) {
+                A740_DP_HDR_METADATA defMeta;
+                const A740_DP_HDR_METADATA *metaPtr = NULL;
+                if (effHdr10) {
+                    if (g_DpHasMpoHdrMeta && g_DpLastMpoHdrMeta.valid) {
+                        metaPtr = &g_DpLastMpoHdrMeta;
+                    } else {
+                        DispBuildDefaultDpHdrMetadata(&defMeta);
+                        metaPtr = &defMeta;
+                    }
+                } else {
+                    g_DpHasMpoHdrMeta = FALSE;
+                }
+                (void)DpSetColorConfig(effBpc, effBt2020, effHdr10, metaPtr);
                 if (DispDpPipelineEnable(&dpTiming)) {
+                    g_DpActiveBpc = effBpc;
+                    g_DpActiveBt2020 = effBt2020;
+                    g_DpActiveHdr10 = effHdr10;
+                    if (effHdr10 || effBt2020) {
+                        /* Re-send HDR SDPs + PERIPH_FLUSH after ~10 VBlanks once sink/PCON locks. */
+                        InterlockedExchange(&g_DpHdrRefreshVblanks, 10);
+                    } else {
+                        InterlockedExchange(&g_DpHdrRefreshVblanks, 0);
+                        InterlockedExchange(&g_DpHdrRefreshReady, 0);
+                    }
                     InterlockedExchange(&g_DpScanPending, 1);
                     DispKickScanout();
+                } else if (effHdr10 || effBpc == 10u) {
+                    /* Fail-safe rollback to 8bpc SDR so monitor never drops to No Signal */
+                    LogPrint("disp: DP 10bpc/HDR10 enable failed -> falling back to 8bpc SDR\n");
+                    (void)DpSetColorConfig(8u, 0u, 0u, NULL);
+                    if (DispDpPipelineEnable(&dpTiming)) {
+                        g_DpActiveBpc = 8u;
+                        g_DpActiveBt2020 = 0u;
+                        g_DpActiveHdr10 = 0u;
+                        InterlockedExchange(&g_DpHdrRefreshVblanks, 0);
+                        InterlockedExchange(&g_DpHdrRefreshReady, 0);
+                        InterlockedExchange(&g_DpScanPending, 1);
+                        DispKickScanout();
+                    }
                 }
             }
         } else if (dpTiming.h_active > 0u && dpTiming.v_active > 0u && dpTiming.pixel_clk_khz > 0u) {
             g_DpCommitTiming = dpTiming;
         }
-    } else if (!hasTgt1 || A->Flags.PathPoweredOff) {
+    } else if (!hasTgt1 || PathPoweredOff) {
+        g_DpActiveBpc = 8u;
+        g_DpActiveBt2020 = 0u;
+        g_DpActiveHdr10 = 0u;
+        g_DpHasMpoHdrMeta = FALSE;
         if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0) {
             DispDpQuiescePipelineBeforeClockGate();
             DpStopVideoStream();
@@ -8769,6 +9110,110 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
     DispCursorRestart();
     DispPublishPanelState(FALSE);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
+{
+    if (A == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return DispCommitVidPnEx(Dxgk, A->hFunctionalVidPn,
+                             A->AffectedVidPnSourceId, A->hPrimaryAllocation,
+                             A->Flags.PathPowerTransition != 0,
+                             A->Flags.PathPoweredOff != 0,
+                             FALSE, FALSE, FALSE, FALSE,
+                             FALSE, 8u, 0u, 0u);
+}
+
+NTSTATUS DispSetTimingsFromVidPn(PDXGKRNL_INTERFACE Dxgk, DXGKARG_SETTIMINGSFROMVIDPN *A)
+{
+    BOOLEAN hasTgt0Path = FALSE, tgt0Active = FALSE;
+    BOOLEAN hasTgt1Path = FALSE, tgt1Active = FALSE;
+    BOOLEAN hasTgt1Color = FALSE;
+    uint8_t wantBpc = 8u, wantBt2020 = 0u, wantHdr10 = 0u;
+    NTSTATUS st;
+
+    if (Dxgk == NULL || A == NULL || (A->PathCount > 0u && A->pSetTimingPathInfo == NULL)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (A->pResultsFlags != NULL) {
+        A->pResultsFlags->Value = 0u;
+    }
+    LogPrint("disp: SetTimingsFromVidPn paths=%u setFlags=0x%x vidPn=%p\n",
+             A->PathCount, A->SetFlags.Value, A->hFunctionalVidPn);
+    for (UINT i = 0u; i < A->PathCount; i++) {
+        DXGK_SET_TIMING_PATH_INFO *pi = &A->pSetTimingPathInfo[i];
+        pi->OutputFlags = 0u;
+        /* Report NONE / SEAMLESS / NONE instead of 0 (DRIVER_ERROR / SYNC_LOSS / INDEFINITE). */
+        pi->GlitchCause = 0xFFu;
+        pi->GlitchEffect = 0xFFu;
+        pi->GlitchDuration = 0xFFu;
+        pi->Reserved = 0u;
+        if (pi->VidPnTargetId == 0u) {
+            hasTgt0Path = TRUE;
+            tgt0Active = (pi->Input.Active != 0u);
+        } else if (pi->VidPnTargetId == 1u) {
+            hasTgt1Path = TRUE;
+            tgt1Active = (pi->Input.Active != 0u);
+            if (tgt1Active) {
+                hasTgt1Color = TRUE;
+                wantBpc = ((pi->SelectedWireFormat.Rgb & 0x04u) != 0u) ? 10u : 8u;
+                if (pi->OutputWireColorSpace == D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G2084_P2020 &&
+                    wantBpc == 10u) {
+                    wantBt2020 = 1u;
+                    wantHdr10 = 1u;
+                } else {
+                    wantBt2020 = 0u;
+                    wantHdr10 = 0u;
+                }
+                LogPrint("disp: SetTimingsFromVidPn tgt=1 active=%u wireCs=%u rgbBits=0x%x -> bpc=%u hdr10=%u\n",
+                         pi->Input.Active, (ULONG)pi->OutputWireColorSpace,
+                         pi->SelectedWireFormat.Rgb, wantBpc, wantHdr10);
+            }
+        }
+    }
+    st = DispCommitVidPnEx(Dxgk, A->hFunctionalVidPn,
+                           D3DDDI_ID_ALL, NULL,
+                           FALSE, FALSE,
+                           hasTgt0Path, tgt0Active,
+                           hasTgt1Path, tgt1Active,
+                           hasTgt1Color, wantBpc, wantBt2020, wantHdr10);
+    for (UINT i = 0u; i < A->PathCount; i++) {
+        DXGK_SET_TIMING_PATH_INFO *pi = &A->pSetTimingPathInfo[i];
+        ULONGLONG inCc = pi->TargetState.ConnectionChangeId;
+        ULONGLONG ccId = 1ULL;
+        if (pi->VidPnTargetId < 2u) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&g_ConnLock, &oldIrql);
+            ccId = g_TargetConnChangeId[pi->VidPnTargetId];
+            KeReleaseSpinLock(&g_ConnLock, oldIrql);
+        }
+        if (inCc > ccId) {
+            ccId = inCc;
+        }
+        if (ccId == 0ULL) {
+            ccId = 1ULL;
+        }
+        /* dxgkrnl ValidatePathOutput requires non-zero ConnectionChangeId and
+         * ConnectionStatus in {LinkConfigurationStarted(12), Failed(13), Succeeded(14)};
+         * REMOVED (3) paths strictly require LinkConfigurationSucceeded(14). */
+        RtlZeroMemory(&pi->TargetState, sizeof(pi->TargetState));
+        pi->TargetState.ConnectionChangeId = ccId;
+        pi->TargetState.TargetId = pi->VidPnTargetId;
+        if (pi->Input.VidPnPathUpdates == 3u /* DXGK_PATH_UPDATE_REMOVED */ ||
+            NT_SUCCESS(st)) {
+            if (pi->Input.VidPnPathUpdates != 3u && pi->VidPnTargetId == 1u &&
+                pi->Input.Active != 0u && !DpIsConnected()) {
+                pi->TargetState.ConnectionStatus = 13u; /* LinkConfigurationFailed */
+            } else {
+                pi->TargetState.ConnectionStatus = 14u; /* LinkConfigurationSucceeded */
+            }
+        } else {
+            pi->TargetState.ConnectionStatus = 13u; /* LinkConfigurationFailed */
+        }
+    }
+    LogPrint("disp: SetTimingsFromVidPn -> 0x%08x\n", st);
+    return st;
 }
 
 static VOID FillVideoSignal(D3DKMDT_VIDEO_SIGNAL_INFO *V, UINT Hz)
@@ -8827,11 +9272,19 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *setIf = NULL;
     const D3DKMDT_VIDPN_SOURCE_MODE *pinned = NULL;
     NTSTATUS st;
-    static const D3DDDIFORMAT kFmts[3] = {
+    static const D3DDDIFORMAT kFmts[4] = {
         D3DDDIFMT_A8R8G8B8,
         D3DDDIFMT_X8R8G8B8,
-        D3DDDIFMT_A8B8G8R8
+        D3DDDIFMT_A8B8G8R8,
+        D3DDDIFMT_A2B10G10R10
     };
+    ULONG fmtCount = 3u;
+    if ((TargetMask & 2u) != 0u) {
+        A740_DP_HDR_CAPS hdr;
+        if (DpGetHdrCaps(&hdr) && hdr.supports_hdr10) {
+            fmtCount = 4u;
+        }
+    }
     static const struct { UINT w; UINT h; } kScaledInternal[] = {
         { 2560u, 1706u },
         { 2560u, 1600u },
@@ -8947,7 +9400,7 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         return st;
     }
     for (ULONG mIdx = 0u; mIdx < modeCount; mIdx++) {
-        for (ULONG i = 0u; i < 3u; i++) {
+        for (ULONG i = 0u; i < fmtCount; i++) {
             D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
             st = setIf->pfnCreateNewModeInfo(hSet, &m);
             if (!NT_SUCCESS(st) || m == NULL) {
@@ -9006,6 +9459,10 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     }
     if (TgtId == 1u) {
         A740_DP_TIMING modes[A740_DP_MAX_MODES];
+        A740_DP_HDR_CAPS hdrCaps;
+        const A740_DP_STATE *dpSt = DpGetState();
+        BOOLEAN haveHdr = DpGetHdrCaps(&hdrCaps) && hdrCaps.supports_hdr10 &&
+                          dpSt != NULL && dpSt->link_trained;
         ULONG mCnt;
         BOOLEAN useFilter = FALSE;
         ULONG added = 0u;
@@ -9034,7 +9491,14 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
                 return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
             }
             FillVideoSignalFromDpTiming(&m->VideoSignalInfo, &modes[i]);
-            m->Preference = (added == 0u) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+            m->WireFormatAndPreference.Value = 0u;
+            m->WireFormatAndPreference.Preference = (added == 0u) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+            m->WireFormatAndPreference.Rgb = 0x02u; /* 8 bpc RGB */
+            if (haveHdr && a740_dp_timing_fits_bpp(&modes[i], dpSt->active_link_rate,
+                                                   dpSt->active_lanes, 30U,
+                                                   hdrCaps.hdmi_max_tmds_mhz)) {
+                m->WireFormatAndPreference.Rgb |= 0x04u; /* 10 bpc RGB */
+            }
             st = setIf->pfnAddMode(hSet, m);
             if (!NT_SUCCESS(st) && st != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
                 setIf->pfnReleaseModeInfo(hSet, m);
@@ -9052,7 +9516,9 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
                 return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
             }
             FillVideoSignal(&m->VideoSignalInfo, kHz[i]);
-            m->Preference = (i == 0) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+            m->WireFormatAndPreference.Value = 0u;
+            m->WireFormatAndPreference.Preference = (i == 0) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+            m->WireFormatAndPreference.Rgb = 0x02u; /* 8 bpc RGB */
             st = setIf->pfnAddMode(hSet, m);
             if (!NT_SUCCESS(st) && st != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
                 setIf->pfnReleaseModeInfo(hSet, m);
@@ -9420,11 +9886,25 @@ static NTSTATUS DispCreateAndPinTargetMode(const DXGK_VIDPN_INTERFACE *VidPnIf, 
         return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
     }
     if (TgtId == 1u && DpTiming != NULL) {
+        A740_DP_HDR_CAPS hdrCaps;
+        const A740_DP_STATE *dpSt = DpGetState();
         FillVideoSignalFromDpTiming(&m->VideoSignalInfo, DpTiming);
+        m->WireFormatAndPreference.Value = 0u;
+        m->WireFormatAndPreference.Preference = D3DKMDT_MP_PREFERRED;
+        m->WireFormatAndPreference.Rgb = 0x02u;
+        if (DpGetHdrCaps(&hdrCaps) && hdrCaps.supports_hdr10 &&
+            dpSt != NULL && dpSt->link_trained &&
+            a740_dp_timing_fits_bpp(DpTiming, dpSt->active_link_rate,
+                                    dpSt->active_lanes, 30U,
+                                    hdrCaps.hdmi_max_tmds_mhz)) {
+            m->WireFormatAndPreference.Rgb |= 0x04u;
+        }
     } else {
         FillVideoSignal(&m->VideoSignalInfo, DispGetTargetHz());
+        m->WireFormatAndPreference.Value = 0u;
+        m->WireFormatAndPreference.Preference = D3DKMDT_MP_PREFERRED;
+        m->WireFormatAndPreference.Rgb = 0x02u;
     }
-    m->Preference = D3DKMDT_MP_PREFERRED;
     modeId = m->Id;
     st = setIf->pfnAddMode(hSet, m);
     if (!NT_SUCCESS(st)) {
@@ -9520,6 +10000,10 @@ NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
     ifm = A->pMonitorSourceModeSetInterface;
     if (A->VideoPresentTargetId == 1u) {
         A740_DP_TIMING modes[A740_DP_MAX_MODES];
+        A740_DP_HDR_CAPS hdrCaps;
+        const A740_DP_STATE *dpSt = DpGetState();
+        BOOLEAN haveHdr = DpGetHdrCaps(&hdrCaps) && hdrCaps.supports_hdr10 &&
+                          dpSt != NULL && dpSt->link_trained;
         ULONG mCnt;
         RtlZeroMemory(modes, sizeof(modes));
         mCnt = DpGetSupportedTimings(modes, A740_DP_MAX_MODES);
@@ -9535,9 +10019,14 @@ NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
             }
             FillVideoSignalFromDpTiming(&m->VideoSignalInfo, &modes[i]);
             m->ColorBasis = D3DKMDT_CB_SRGB;
-            m->ColorCoeffDynamicRanges.FirstChannel = 8;
-            m->ColorCoeffDynamicRanges.SecondChannel = 8;
-            m->ColorCoeffDynamicRanges.ThirdChannel = 8;
+            {
+                UINT bpc = (haveHdr && a740_dp_timing_fits_bpp(&modes[i], dpSt->active_link_rate,
+                                                               dpSt->active_lanes, 30U,
+                                                               hdrCaps.hdmi_max_tmds_mhz)) ? 10u : 8u;
+                m->ColorCoeffDynamicRanges.FirstChannel = bpc;
+                m->ColorCoeffDynamicRanges.SecondChannel = bpc;
+                m->ColorCoeffDynamicRanges.ThirdChannel = bpc;
+            }
             m->ColorCoeffDynamicRanges.FourthChannel = 0;
             m->Origin = D3DKMDT_MCO_DRIVER;
             m->Preference = (i == 0u) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
@@ -11222,6 +11711,49 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
 
     /* Update Target 1 (DP) first so Clone mode never skips DP when Target 0 takes the immediate flip fast-path */
     if (forTgt1) {
+        if (A->pHDRMetaData != NULL) {
+            if (A->pHDRMetaData->Type == D3DDDI_HDR_METADATA_TYPE_HDR10 &&
+                A->pHDRMetaData->Size >= sizeof(D3DDDI_HDR_METADATA_HDR10) &&
+                A->pHDRMetaData->pMetaData != NULL) {
+                const D3DDDI_HDR_METADATA_HDR10 *in =
+                    (const D3DDDI_HDR_METADATA_HDR10 *)A->pHDRMetaData->pMetaData;
+                A740_DP_HDR_METADATA nextMeta;
+                RtlZeroMemory(&nextMeta, sizeof(nextMeta));
+                nextMeta.valid = 1u;
+                nextMeta.eotf = DP_HDR_EOTF_PQ_ST2084;
+                nextMeta.red[0] = in->RedPrimary[0];
+                nextMeta.red[1] = in->RedPrimary[1];
+                nextMeta.green[0] = in->GreenPrimary[0];
+                nextMeta.green[1] = in->GreenPrimary[1];
+                nextMeta.blue[0] = in->BluePrimary[0];
+                nextMeta.blue[1] = in->BluePrimary[1];
+                nextMeta.white[0] = in->WhitePoint[0];
+                nextMeta.white[1] = in->WhitePoint[1];
+                /* D3DDDI_HDR_METADATA_HDR10: MaxMasteringLuminance is whole nits; Min is 1/10000 nits. */
+                nextMeta.max_mastering_lum = (uint16_t)((in->MaxMasteringLuminance > 65535u)
+                                                        ? 65535u : in->MaxMasteringLuminance);
+                nextMeta.min_mastering_lum = (uint16_t)((in->MinMasteringLuminance > 65535u)
+                                                        ? 65535u : in->MinMasteringLuminance);
+                nextMeta.max_cll = in->MaxContentLightLevel;
+                nextMeta.max_fall = in->MaxFrameAverageLightLevel;
+                if (!g_DpHasMpoHdrMeta ||
+                    RtlCompareMemory(&g_DpLastMpoHdrMeta, &nextMeta, sizeof(nextMeta)) != sizeof(nextMeta)) {
+                    g_DpLastMpoHdrMeta = nextMeta;
+                    g_DpHasMpoHdrMeta = TRUE;
+                    DpQueueHdrMetadataUpdate(&nextMeta);
+                }
+            } else if (A->pHDRMetaData->Type == D3DDDI_HDR_METADATA_TYPE_NONE && g_DpHasMpoHdrMeta) {
+                g_DpHasMpoHdrMeta = FALSE;
+                RtlZeroMemory(&g_DpLastMpoHdrMeta, sizeof(g_DpLastMpoHdrMeta));
+                if (g_DpActiveHdr10) {
+                    A740_DP_HDR_METADATA defMeta;
+                    DispBuildDefaultDpHdrMetadata(&defMeta);
+                    DpQueueHdrMetadataUpdate(&defMeta);
+                } else {
+                    DpQueueHdrMetadataUpdate(NULL);
+                }
+            }
+        }
         if (enabledCount > 0u) {
             ULONG cnt = (enabledCount > 4u) ? 4u : enabledCount;
             for (i = 0; i < cnt; i++) {
