@@ -2746,7 +2746,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.23.0 (rotation hold + shared VSYNC fallback) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.28.0 (dual-LM DP sw cursor fallback) ====\n");
     LogFlush();
     MsmInit();
 
