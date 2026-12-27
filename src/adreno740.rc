@@ -1,6 +1,6 @@
 1 VERSIONINFO
-FILEVERSION     2,19,23,0
-PRODUCTVERSION  2,19,23,0
+FILEVERSION     2,19,28,0
+PRODUCTVERSION  2,19,28,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -13,11 +13,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "SharkyWoA\0"
             VALUE "FileDescription",  "Adreno 740 WDDM 2.7 Kernel-Mode Display & 3D Driver\0"
-            VALUE "FileVersion",      "2.19.23.0\0"
+            VALUE "FileVersion",      "2.19.28.0\0"
             VALUE "InternalName",     "Adreno740.sys\0"
             VALUE "OriginalFilename", "Adreno740.sys\0"
             VALUE "ProductName",      "Adreno 740 WDDM Driver\0"
-            VALUE "ProductVersion",   "2.19.23.0\0"
+            VALUE "ProductVersion",   "2.19.28.0\0"
         END
     END
     BLOCK "VarFileInfo"

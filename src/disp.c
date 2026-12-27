@@ -832,6 +832,7 @@ static ULONG g_CursorPa;
 static PEX_TIMER g_CursorTimer;
 static volatile LONG g_CursorReserved, g_CursorPending, g_CursorModeset, g_CursorReset;
 static volatile LONG g_CursorHiddenSources, g_CursorPoweredOff;
+static volatile LONG g_DpDualSwCursorLogged;
 
 BOOLEAN DispCursorSupported(VOID)
 {
@@ -952,7 +953,19 @@ static BOOLEAN DispCursorApplyLocked(ULONG Dp, BOOLEAN Hide)
     A740_MPO_HW_IO io;
     ULONG rot = 0, slot = t->Slot;
     BOOLEAN upload = FALSE;
-    if (!Hide && (ULONG)src < 2u && !(g_CursorHiddenSources & (1 << src)) &&
+    /* Issue #65 fallback: hardware cursor on dual-LM DP corrupts LM3 blend and
+     * draws a black box around the pointer.  Keep HW cursor disabled there and
+     * let the OS composite a software cursor instead. */
+    if (Dp && dual) {
+        plan.mask = 0;
+        upload = FALSE;
+        if (InterlockedExchange(&g_DpDualSwCursorLogged, 1) == 0) {
+            LogPrint("disp: DP cursor disabled on dual-LM (sw cursor)\n");
+        }
+    } else if (Dp && g_DpDualSwCursorLogged) {
+        InterlockedExchange(&g_DpDualSwCursorLogged, 0);
+    }
+    if (!Hide && !dual && (ULONG)src < 2u && !(g_CursorHiddenSources & (1 << src)) &&
         !(g_CursorPoweredOff & (1 << Dp)) && (Dp ? g_DpVisible : !g_DisplayBlank && g_Tgt0Visible)) {
         KIRQL irql;
         A740_CURSOR_POS pos;
@@ -1103,6 +1116,16 @@ NTSTATUS DispSetPointerShape(const DXGKARG_SETPOINTERSHAPE *A)
     NTSTATUS status = STATUS_NOT_SUPPORTED;
     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
     LONG targets = DispCursorTargets(src);
+    if (DispCursorSupported() && targets && (targets & 2) && g_DpActiveDualLm) {
+        /* Returning NOT_SUPPORTED makes DWM/DXG render a software cursor for
+         * this source; also hide any HW cursor that was left on DP. */
+        if (InterlockedExchange(&g_DpDualSwCursorLogged, 1) == 0) {
+            LogPrint("disp: DP cursor disabled on dual-LM (sw cursor)\n");
+        }
+        DispCursorQueue(2);
+        KeReleaseMutex(&g_ScanLock, FALSE);
+        return STATUS_NOT_SUPPORTED;
+    }
     if (DispCursorSupported() && targets) {
         if (a740_cursor_shape(&g_CursorShape[src], A->Flags.Value, A->pPixels, A->Width, A->Height,
                               A->Pitch, A->XHot, A->YHot)) {
@@ -1123,6 +1146,8 @@ NTSTATUS DispSetPointerPosition(const DXGKARG_SETPOINTERPOSITION *A)
     UINT src = A->VidPnSourceId;
     LONG targets = DispCursorTargets(src);
     if (!targets) return STATUS_SUCCESS;
+    if ((targets & 2) && g_DpActiveDualLm)
+        return A->Flags.Visible ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
     if (!DispCursorSupported() || KeGetCurrentIrql() > DISPATCH_LEVEL)
         return A->Flags.Visible ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
     KeAcquireSpinLock(&g_CursorPosLock, &irql);
